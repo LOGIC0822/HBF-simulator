@@ -1,0 +1,169 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <vector>
+
+namespace hbf_hybrid {
+
+using Time = std::uint64_t;  // femtoseconds
+using Address = std::uint64_t;
+constexpr Time fs_per_ns = 1'000'000;
+constexpr Address page_bytes = 4096;
+constexpr Time no_deadline = std::numeric_limits<Time>::max();
+
+enum class Route { hbm, staged, direct };
+enum class Submit { accepted, busy, rejected };
+enum class Prefetch { issued, present, blocked };
+
+struct DeviceCompletion {
+    std::uint64_t id;
+    Time time;
+    bool ok;
+};
+
+class ReadDevice {
+public:
+    virtual ~ReadDevice() = default;
+    virtual Address capacity() const = 0;
+    virtual Submit submit(std::uint64_t id, Address page, Time now) = 0;
+    // 推进到最早的读完成时刻，最多推进到外层指定的截止时刻。
+    virtual std::vector<DeviceCompletion> advance(Time deadline) = 0;
+};
+
+struct PortTiming {
+    double bytes_per_ns;
+    Time propagation;
+    std::uint32_t max_in_flight = 0;  // Zero leaves propagation pipelined without a credit limit.
+};
+
+struct Config {
+    PortTiming hbm;
+    PortTiming sram;
+    // 回传端口留空时仍统计字节，额外时延为零。
+    PortTiming gpu_return{};
+    Address hbm_capacity;
+    Address hbm_local_bytes;
+    Address lhb_capacity;
+    Address rx_capacity;
+    Address sram_capacity;
+    std::uint32_t device_credits;
+    // 映射空间可以包含 HBF 对象的地址空洞，HBM 只为本地对象保留容量。
+    std::optional<Address> hbm_local_reserved{};
+    Address max_replica_bytes = std::numeric_limits<Address>::max();
+    // RX shares the SRAM port unless the target has a separate RX port.
+    std::optional<PortTiming> rx{};
+    // Optional transfer outside the SDK, before either destination is filled.
+    std::optional<PortTiming> hbf_return{};
+    // HBM 副本地址窗独立于本地逻辑地址；默认从本地窗口末尾对齐后开始。
+    std::optional<Address> hbm_replica_base{};
+};
+
+struct Counters {
+    std::uint64_t hbf_submitted = 0;
+    std::uint64_t hbf_read_bytes = 0;
+    std::uint64_t hbm_local_read = 0;
+    std::uint64_t hbm_local_write = 0;
+    std::uint64_t hbm_replica_read = 0;
+    std::uint64_t hbm_replica_write = 0;
+    std::uint64_t rx_write = 0;
+    std::uint64_t rx_read = 0;
+    std::uint64_t lhb_write = 0;
+    std::uint64_t lhb_read = 0;
+    std::uint64_t gpu_return = 0;
+    std::uint64_t page_merges = 0;
+    std::uint64_t lhb_evictions = 0;
+    std::uint64_t hbm_evictions = 0;
+    std::uint64_t capacity_stalls = 0;
+    std::uint64_t sdk_busy = 0;
+    std::uint64_t sdk_failures = 0;
+    std::uint32_t peak_device_reads = 0;
+    Address peak_rx_bytes = 0;
+    Address peak_lhb_bytes = 0;
+    Address peak_replica_bytes = 0;
+    std::uint64_t prefetch_issued = 0;
+    std::uint64_t prefetch_ready = 0;
+    std::uint64_t prefetch_hit = 0;
+    std::uint64_t prefetch_late = 0;
+    std::uint64_t prefetch_evicted_unused = 0;
+    std::uint64_t prefetch_failed = 0;
+    std::uint64_t pending_page_admissions = 0;
+    std::uint64_t pending_page_merges = 0;
+    std::size_t peak_pending_pages = 0;
+    std::uint64_t read_batches = 0;
+    std::uint64_t read_input_spans = 0;
+    std::uint64_t read_segments = 0;
+    std::uint64_t port_transfers = 0;
+    std::uint64_t port_events = 0;
+};
+
+struct ReplicaLocation {
+    Route route;  // staged 的目标是 HBM，direct 的目标是 LHB。
+    Address source_page;
+    Address target_page;
+    std::uint64_t generation;  // 同一目标槽位回收重用时，代号更新。
+};
+
+struct ReadSpan {
+    Address address;
+    Address bytes;
+};
+
+struct TraceEvent {
+    Time time;
+    const char* event;
+    Route route;
+    Address address;
+    Address bytes;
+    std::uint64_t request_id;
+    std::optional<ReplicaLocation> replica{};
+};
+
+class Memory {
+public:
+    using Done = std::function<void(Time, bool)>;
+    using ReadDone = std::function<void(Time, bool, std::vector<ReplicaLocation>)>;
+    using ReadFragment = std::function<void(ReadSpan, Time, bool, std::optional<ReplicaLocation>)>;
+    using Observer = std::function<void(const TraceEvent&)>;
+    using ReplicaEvicted = std::function<void(ReplicaLocation)>;
+
+    Memory(Config config, ReadDevice* device, Observer observe = {});
+    ~Memory();
+    Memory(const Memory&) = delete;
+    Memory& operator=(const Memory&) = delete;
+
+    // HBF 源在本次运行中按整页保留，消费者只能读取登记的有效范围。
+    void register_source(Address page_aligned_base, Address valid_bytes);
+    // 本地路径使用 HBM 地址，staged 和 direct 使用已登记的 HBF 源地址。
+    void read(Route route, Address address, Address bytes, Done done);
+    // 同一个消费者的一批范围共用一次准入。返回实际提供数据的副本及代号。
+    void read_ranges(Route route, std::vector<ReadSpan> ranges, ReadDone done, ReadFragment fragment = {});
+    // 查询当前已发布的副本。结果描述查询时的映射，读取仍由 read 锁定副本。
+    std::optional<ReplicaLocation> ready_replica(Route route, Address source_page) const;
+    void set_replica_evicted(ReplicaEvicted callback);
+    // 在资源释放、必需读完成本轮准入之后，唤醒可延后的访问。
+    void set_resource_wakeup(std::function<void()> callback);
+    // Effective return service for a profiled HBM-only kernel at a drained boundary.
+    void set_hbm_gpu_return_rate(double bytes_per_ns);
+    // 按不可变源页准备副本。回调时副本可读，且尚未产生 GPU 读取。
+    void prepare_staged(Address page, Done ready);
+    // 只在有空闲资源时预取，不排入无界等待队列，也不因预取驱逐副本。
+    Prefetch try_prefetch(Route route, Address page, Done ready);
+    void write_local(Address address, Address bytes, Done done);
+    void schedule(Time at, std::function<void()> action);
+    void run(Time deadline = no_deadline);
+    // 到达消费者完成点即停止，保留尚未处理的设备与外层事件。
+    void run_until(const std::function<bool()>& completed);
+    Time now() const;
+    const Counters& counters() const;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace hbf_hybrid

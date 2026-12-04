@@ -1,0 +1,302 @@
+#pragma once
+
+#include "memory.hpp"
+
+#include <array>
+#include <cstdlib>
+#include <istream>
+#include <list>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace hbf_hybrid {
+
+struct GpuL2AddressLocation {
+    unsigned partition;
+    std::size_t set;
+    std::int64_t peer_set;  // -1 when a peer copy was not characterized.
+};
+using GpuL2AddressMap = std::unordered_map<Address, GpuL2AddressLocation>;
+
+// Each row gives the line byte address, home partition, home set and peer set.
+inline std::shared_ptr<const GpuL2AddressMap> read_gpu_l2_address_map(std::istream& input) {
+    auto map = std::make_shared<GpuL2AddressMap>();
+    while (input >> std::ws && !input.eof()) {
+        Address address;
+        GpuL2AddressLocation location;
+        if (!(input >> address >> location.partition >> location.set >> location.peer_set))
+            throw std::invalid_argument("Invalid GPU L2 address map row");
+        if (!map->emplace(address, location).second)
+            throw std::invalid_argument("Duplicate address in GPU L2 address map");
+    }
+    if (map->empty()) throw std::invalid_argument("Empty GPU L2 address map");
+    return map;
+}
+
+enum class GpuL2Replication { both, peer_hits, fills, none };
+
+struct GpuL2Geometry {
+    unsigned partitions = 1;
+    unsigned ways = 0;  // Zero gives one fully associative set per partition.
+    Address partition_xor_mask = 0;
+    std::shared_ptr<const GpuL2AddressMap> address_map{};
+    std::optional<std::uint64_t> page_placement_seed{};
+    bool accelsim_a100 = false;
+    GpuL2Replication replication = GpuL2Replication::both;
+};
+
+// A line occupies one tag slot even if only one of its sectors has been filled.
+// The two coherent partitions can hold separate copies of the same sector.
+class GpuL2Tags {
+public:
+    using Mask = std::uint32_t;
+    static constexpr Address line_bytes = 128;
+    static constexpr Address sector_bytes = 32;
+
+    GpuL2Tags(Address capacity, GpuL2Geometry geometry) : geometry_(geometry) {
+        if (geometry.partitions != 1 && geometry.partitions != 2)
+            throw std::invalid_argument("GPU L2 geometry requires one or two partitions");
+        if (!geometry.address_map && !geometry.accelsim_a100 &&
+            ((geometry.partitions == 2) != bool(geometry.partition_xor_mask) ||
+             geometry.partition_xor_mask % line_bytes))
+            throw std::invalid_argument("Invalid GPU L2 partition mapping");
+        const auto bytes_per_partition = line_bytes * geometry.partitions;
+        if (!capacity || capacity % bytes_per_partition)
+            throw std::invalid_argument("GPU L2 capacity must hold complete lines in each partition");
+        const auto lines = capacity / bytes_per_partition;
+        ways_ = geometry.ways ? geometry.ways : lines;
+        if (lines % ways_) throw std::invalid_argument("GPU L2 ways do not divide the partition");
+        if (geometry.page_placement_seed &&
+            (geometry.address_map || capacity != (40ULL << 20) || geometry.partitions != 2 ||
+             ways_ != 16 || geometry.partition_xor_mask != 0x122000))
+            throw std::invalid_argument("Page placement requires the A100 40 MiB, two-partition, 16-way geometry");
+        if (geometry.accelsim_a100 &&
+            (geometry.address_map || geometry.page_placement_seed || capacity != (40ULL << 20) ||
+             geometry.partitions != 2 || ways_ != 16 || geometry.partition_xor_mask))
+            throw std::invalid_argument("Accel-Sim A100 requires 40 MiB, two partitions, 16 ways and no partition XOR mask");
+        if (geometry.address_map) {
+            if (geometry.address_map->empty()) throw std::invalid_argument("Empty GPU L2 address map");
+            for (const auto& [base, location] : *geometry.address_map) {
+                if (base % line_bytes || location.partition >= geometry.partitions || location.set >= lines / ways_ ||
+                    location.peer_set < -1 || (location.peer_set >= 0 &&
+                        (geometry.partitions == 1 || Address(location.peer_set) >= lines / ways_)))
+                    throw std::invalid_argument("GPU L2 address map does not match the geometry");
+            }
+        }
+        for (unsigned i = 0; i < geometry.partitions; ++i) {
+            banks_[i].sets.resize(lines / ways_);
+            banks_[i].tags.reserve(lines);
+        }
+    }
+
+    template<typename Evict>
+    void fill(Route route, Address address, Mask mask, int requester, Evict evict) {
+        const auto [key, sector] = sector_key(route, address);
+        const auto home = partition(address);
+        put(home, key, sector, mask, evict);
+        const auto copy_on_fill = geometry_.replication == GpuL2Replication::both ||
+                                  geometry_.replication == GpuL2Replication::fills;
+        if (copy_on_fill && requester >= 0 && unsigned(requester) != home)
+            put(unsigned(requester), key, sector, mask, evict);
+    }
+
+    template<typename Evict>
+    bool hit(Route route, Address address, Mask mask, int requester, bool replicate, Evict evict) {
+        const auto [key, sector] = sector_key(route, address);
+        const auto local = requester < 0 ? partition(address) : unsigned(requester);
+        if (auto* found = lookup(local, key)) {
+            refresh(local, key, *found);
+            if (!(mask & ~found->sectors[sector])) return false;
+        }
+        auto* peer = lookup(1 - local, key);
+        if (!peer)
+            throw std::logic_error("GPU L2 sector marked valid without a resident tag");
+        refresh(1 - local, key, *peer);
+        const auto copy_on_hit = geometry_.replication == GpuL2Replication::both ||
+                                 geometry_.replication == GpuL2Replication::peer_hits;
+        if (replicate && copy_on_hit) put(local, key, sector, mask, evict);
+        return true;
+    }
+
+    void discard(Route route, Address address, Mask mask) {
+        const auto [key, sector] = sector_key(route, address);
+        for (unsigned index = 0; index < geometry_.partitions; ++index) {
+            auto& bank = banks_[index];
+            auto found = bank.tags.find(key);
+            if (found == bank.tags.end()) continue;
+            auto& tag = found->second;
+            tag.sectors[sector] &= ~mask;
+            if (!(tag.sectors[0] | tag.sectors[1] | tag.sectors[2] | tag.sectors[3])) {
+                bank.sets[set_index(index, key.base)].lru.erase(tag.position);
+                if (bank.recent == &tag) bank.recent = nullptr;
+                bank.tags.erase(found);
+            }
+        }
+    }
+
+    bool accepts_requester(int requester) const {
+        return requester == -1 || (requester >= 0 && unsigned(requester) < geometry_.partitions);
+    }
+
+    unsigned partitions() const { return geometry_.partitions; }
+    void set_replication(GpuL2Replication replication) { geometry_.replication = replication; }
+
+private:
+    struct Line {
+        Route route;
+        Address base;
+        bool operator==(const Line& other) const { return route == other.route && base == other.base; }
+    };
+    struct Hash {
+        std::size_t operator()(Line line) const { return line.base / line_bytes * 3 + unsigned(line.route); }
+    };
+    using Recency = std::list<Line>;
+    struct Tag {
+        std::array<Mask, line_bytes / sector_bytes> sectors{};
+        Recency::iterator position;
+    };
+    struct Set { Recency lru; };
+    struct Bank {
+        std::unordered_map<Line, Tag, Hash> tags;
+        std::vector<Set> sets;
+        Line recent_key{};
+        Tag* recent = nullptr;
+    };
+
+    Tag* lookup(unsigned index, Line key) {
+        auto& bank = banks_[index];
+        if (tag_hint_ && bank.recent && bank.recent_key == key) return bank.recent;
+        const auto found = bank.tags.find(key);
+        if (found == bank.tags.end()) return nullptr;
+        if (tag_hint_) {
+            bank.recent_key = key;
+            bank.recent = &found->second;
+        }
+        return &found->second;
+    }
+
+    static std::pair<Line, unsigned> sector_key(Route route, Address address) {
+        return {{route, address - address % line_bytes}, unsigned(address % line_bytes / sector_bytes)};
+    }
+
+    static constexpr unsigned accelsim_sets_per_subpartition = 128;
+    static constexpr unsigned accelsim_subpartitions_per_half = 80;
+
+    static std::pair<unsigned, unsigned> accelsim_a100_location(Address address) {
+        // SM80_A100 uses dramid@8, 40 channels and four subpartitions per channel.
+        constexpr unsigned channels = 40;
+        const Address channel_address = address >> 8;
+        const auto channel = unsigned(channel_address % channels);
+        const Address within_channel = ((channel_address / channels) << 8) | (address & 0xff);
+        const auto subpartition = 4 * channel + unsigned((within_channel >> 7) & 1) +
+                                  2 * unsigned((within_channel >> 12) & 1);
+        // Drop byte address bits 7 and 12 before XOR indexing the 128 sets.
+        const Address line = ((within_channel >> 8) & 0xf) | ((within_channel >> 13) << 4);
+        const auto set = unsigned((line ^ (line >> 7)) & (accelsim_sets_per_subpartition - 1));
+        return {subpartition, set};
+    }
+
+    const GpuL2AddressLocation& measured_location(Address address) const {
+        const auto base = address - address % line_bytes;
+        const auto found = geometry_.address_map->find(base);
+        if (found == geometry_.address_map->end())
+            throw std::invalid_argument("GPU L2 address map has no line for byte address " + std::to_string(base));
+        return found->second;
+    }
+
+    unsigned partition(Address address) const {
+        if (geometry_.address_map) return measured_location(address).partition;
+        if (geometry_.accelsim_a100)
+            return accelsim_a100_location(address).first / accelsim_subpartitions_per_half;
+        return __builtin_parityll(address & geometry_.partition_xor_mask);
+    }
+
+    static std::size_t page_placement_set(Address base, Address partition_line, std::uint64_t seed) {
+        constexpr unsigned page_shift = 21;
+        constexpr Address lines_per_page_per_partition = (1ULL << page_shift) / line_bytes / 2;
+        constexpr Address sets_per_stripe = 8;
+        constexpr Address stripes_per_partition = 10240 / sets_per_stripe;
+        // Sample an unknown page placement. Permuting aligned groups of eight
+        // sets retains neighboring-line structure in each hypothetical page.
+        std::uint64_t color = ((base >> page_shift) ^ (seed * 0x9e3779b97f4a7c15ULL)) + 0x9e3779b97f4a7c15ULL;
+        color = (color ^ (color >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        color = (color ^ (color >> 27)) * 0x94d049bb133111ebULL;
+        color ^= color >> 31;
+        const auto within_page = partition_line % lines_per_page_per_partition;
+        auto stride = ((color >> 20) % stripes_per_partition) | 1;
+        if (stride % 5 == 0) stride += 2;  // A stride coprime to 1280 gives a permutation.
+        const auto stripe = ((within_page / sets_per_stripe) * stride +
+                             (color >> 3) % stripes_per_partition) % stripes_per_partition;
+        return stripe * sets_per_stripe + (within_page ^ color) % sets_per_stripe;
+    }
+
+    std::size_t set_index(unsigned bank, Address base) const {
+        if (geometry_.accelsim_a100) {
+            const auto [subpartition, set] = accelsim_a100_location(base);
+            // The v3 peer copy uses the corresponding subpartition in the other half.
+            return (subpartition % accelsim_subpartitions_per_half) * accelsim_sets_per_subpartition + set;
+        }
+        if (geometry_.address_map) {
+            const auto& location = measured_location(base);
+            if (bank == location.partition) return location.set;
+            if (location.peer_set < 0)
+                throw std::invalid_argument("GPU L2 address map has no peer set for byte address " + std::to_string(base));
+            return std::size_t(location.peer_set);
+        }
+        auto line = base / line_bytes;
+        if (geometry_.partitions == 2) {
+            // Skip the lowest home-selection bit when numbering sets within a partition.
+            const auto bit = (geometry_.partition_xor_mask & -geometry_.partition_xor_mask) / line_bytes;
+            line = (line & (bit - 1)) | ((line >> 1) & ~(bit - 1));
+        }
+        if (geometry_.page_placement_seed) return page_placement_set(base, line, *geometry_.page_placement_seed);
+        return line % banks_[0].sets.size();
+    }
+
+    void refresh(unsigned bank, Line key, Tag& tag) {
+        auto& lru = banks_[bank].sets[set_index(bank, key.base)].lru;
+        lru.splice(lru.begin(), lru, tag.position);
+    }
+
+    template<typename Evict>
+    void put(unsigned index, Line key, unsigned sector, Mask mask, Evict evict) {
+        auto& bank = banks_[index];
+        auto& lru = bank.sets[set_index(index, key.base)].lru;
+        if (auto* found = lookup(index, key)) {
+            found->sectors[sector] |= mask;
+            lru.splice(lru.begin(), lru, found->position);
+            return;
+        }
+        if (lru.size() == ways_) {
+            const auto victim = lru.back();
+            const auto old = bank.tags.find(victim);
+            const auto peer = banks_[1 - index].tags.find(victim);
+            for (unsigned i = 0; i < line_bytes / sector_bytes; ++i) {
+                auto lost = old->second.sectors[i];
+                if (peer != banks_[1 - index].tags.end()) lost &= ~peer->second.sectors[i];
+                if (lost) evict(victim.route, victim.base + i * sector_bytes, lost);
+            }
+            if (bank.recent == &old->second) bank.recent = nullptr;
+            bank.tags.erase(old);
+            lru.pop_back();
+        }
+        lru.push_front(key);
+        auto& tag = bank.tags.emplace(key, Tag{{}, lru.begin()}).first->second;
+        tag.sectors[sector] = mask;
+        if (tag_hint_) {
+            bank.recent_key = key;
+            bank.recent = &tag;
+        }
+    }
+
+    GpuL2Geometry geometry_;
+    Address ways_;
+    std::array<Bank, 2> banks_;
+    const bool tag_hint_ = std::getenv("V3_L2_TAG_LOOKUP_HINT") != nullptr;
+};
+
+}  // namespace hbf_hybrid
