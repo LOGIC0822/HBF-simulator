@@ -145,6 +145,17 @@ struct Source {
     Address allocation_end;
 };
 
+struct Writeback {
+    Address source;
+    Address tx_slot = 0;
+    Memory::Done done;
+};
+
+struct AcceptedRequest {
+    Address page;
+    bool write;
+};
+
 }  // namespace
 
 class Memory::Impl {
@@ -156,24 +167,34 @@ public:
           gpu_{config.gpu_return, "gpu_return_start", "gpu_return_end", {}},
           rx_{config.rx.value_or(config.sram), "rx_port_start", "rx_port_end", {}},
           hbf_return_{config.hbf_return.value_or(PortTiming{}), "hbf_return_start", "hbf_return_end", {}} {
+        const auto local_reserved = config.hbm_local_reserved.value_or(config.hbm_local_bytes);
+        const auto hbm_tx_bytes = config.tx_in_hbm ? config.tx_capacity : 0;
+        const auto sram_tx_bytes = config.tx_in_hbm ? 0 : config.tx_capacity;
         if (!valid_port(config.hbm, false) || !valid_port(config.sram, false) ||
             !valid_port(config.gpu_return, true) || !valid_port(rx_.timing, false) ||
             !valid_port(hbf_return_.timing, true) ||
-            config.hbm_local_reserved.value_or(config.hbm_local_bytes) > config.hbm_capacity ||
-            config.hbm_local_reserved.value_or(config.hbm_local_bytes) > config.hbm_local_bytes ||
+            local_reserved > config.hbm_capacity || local_reserved > config.hbm_local_bytes ||
+            hbm_tx_bytes > config.hbm_capacity - local_reserved ||
             config.lhb_capacity > config.sram_capacity ||
             config.rx_capacity > config.sram_capacity - config.lhb_capacity ||
+            sram_tx_bytes > config.sram_capacity - config.lhb_capacity - config.rx_capacity ||
+            config.tx_capacity % page_bytes || (config.tx_capacity && !device) ||
             (device && !config.device_credits)) {
             throw std::invalid_argument("Invalid Hybrid memory configuration");
         }
+        tx_slots_.base = config.lhb_capacity + config.rx_capacity;
         const auto staged_pages = page_limit(Route::staged);
-        if (staged_pages || config.hbm_replica_base) {
+        if (staged_pages || config.hbm_replica_base || hbm_tx_bytes) {
             const auto end = config.hbm_local_bytes;
             constexpr auto max_address = std::numeric_limits<Address>::max();
             const auto padding = (page_bytes - end % page_bytes) % page_bytes;
             if (padding > max_address - end) throw std::invalid_argument("HBM replica window overflows");
-            const auto base = config.hbm_replica_base.value_or(end + padding);
-            if (base % page_bytes || base < end || staged_pages > (max_address - base) / page_bytes)
+            const auto aligned_end = end + padding;
+            if (hbm_tx_bytes > max_address - aligned_end) throw std::invalid_argument("HBM TX window overflows");
+            if (hbm_tx_bytes) tx_slots_.base = aligned_end;
+            const auto replica_start = aligned_end + hbm_tx_bytes;
+            const auto base = config.hbm_replica_base.value_or(replica_start);
+            if (base % page_bytes || base < replica_start || staged_pages > (max_address - base) / page_bytes)
                 throw std::invalid_argument("Invalid HBM replica address window");
             hbm_slots_.base = base;
         }
@@ -191,7 +212,7 @@ public:
         while (advance_one(deadline)) {}
         if (deadline != no_deadline) {
             now_ = deadline;
-        } else if (!flights_.empty() || !returning_.empty() ||
+        } else if (!flights_.empty() || !returning_.empty() || !writebacks_.empty() ||
                    pending_pages() || !accepted_.empty()) {
             throw std::logic_error("Hybrid requests remain with no future event to release resources");
         }
@@ -213,9 +234,13 @@ public:
         const auto last_page = (valid_end - 1) / page_bytes;
         const auto allocation_end = (last_page + 1) * page_bytes;
         const auto next = sources_.lower_bound(base);
+        const auto writer = writebacks_.lower_bound(base);
         if ((next != sources_.end() && allocation_end > next->first) ||
             (next != sources_.begin() && base < std::prev(next)->second.allocation_end)) {
             throw std::invalid_argument("Immutable Hybrid source allocations overlap");
+        }
+        if (writer != writebacks_.end() && writer->first < allocation_end) {
+            throw std::invalid_argument("Immutable Hybrid source overlaps a pending writeback");
         }
         sources_.emplace_hint(next, base, Source{valid_end, allocation_end});
     }
@@ -340,6 +365,23 @@ public:
         });
     }
 
+    void writeback_page(Address source, Address target, Done done) {
+        if (!config_.tx_capacity || !done || source % page_bytes || target % page_bytes) {
+            throw std::invalid_argument("Hybrid writeback needs TX space, aligned pages and a callback");
+        }
+        require_range(source, page_bytes, config_.hbm_local_bytes);
+        require_range(target, page_bytes, device_->capacity());
+        const auto next = sources_.upper_bound(target);
+        if (next != sources_.begin() && target < std::prev(next)->second.allocation_end) {
+            throw std::invalid_argument("Hybrid writeback cannot overwrite an immutable HBF source");
+        }
+        if (!writebacks_.emplace(target, Writeback{source, 0, std::move(done)}).second) {
+            throw std::invalid_argument("Hybrid writeback target already has a pending write");
+        }
+        waiting_tx_.push_back(target);
+        start_writebacks();
+    }
+
     Time now() const { return now_; }
     const Counters& counters() const { return counters_; }
     void set_replica_evicted(ReplicaEvicted callback) { replica_evicted_ = std::move(callback); }
@@ -461,7 +503,8 @@ private:
     Address page_limit(Route route) const {
         const auto capacity = route == Route::staged
                                   ? std::min(config_.max_replica_bytes, config_.hbm_capacity -
-                                      config_.hbm_local_reserved.value_or(config_.hbm_local_bytes))
+                                      config_.hbm_local_reserved.value_or(config_.hbm_local_bytes) -
+                                      (config_.tx_in_hbm ? config_.tx_capacity : 0))
                                   : config_.lhb_capacity;
         return capacity / page_bytes;
     }
@@ -668,7 +711,12 @@ private:
     }
 
     void submit_queued() {
-        if (device_busy_ || accepted_.size() == flights_.size()) return;
+        if (device_busy_ || accepted_.size() >= config_.device_credits) return;
+        if (accepted_.size() - accepted_writes_ < flights_.size()) submit_reads();
+        submit_writes();
+    }
+
+    void submit_reads() {
         std::vector<std::tuple<bool, std::uint64_t, Address>> queued;
         for (const auto& [page, flight] : flights_) {
             if (!flight.accepted) queued.emplace_back(background(flight.targets, page), flight.id, page);
@@ -676,26 +724,96 @@ private:
         // 先提交必需读，同级按页的准入顺序。尚未接收时，同页必需读可提升优先级。
         std::sort(queued.begin(), queued.end());
         for (const auto& [priority, id, page] : queued) {
+            if (accepted_.size() >= config_.device_credits) break;
             auto& flight = flights_.at(page);
             const auto status = device_->submit(id, page, now_);
-            if (status == Submit::busy && !accepted_.empty()) {
-                ++counters_.sdk_busy;
-                device_busy_ = true;
-                break;
-            }
+            if (wait_for_device(status)) break;
             if (status != Submit::accepted) {
-                // 无在途读时，busy 状态没有完成事件可唤醒重试。
                 schedule(now_, [this, page] { finish_device(page, false); });
                 flight.accepted = true;
                 continue;
             }
             flight.accepted = true;
-            accepted_.emplace(id, page);
+            accepted_.emplace(id, AcceptedRequest{page, false});
             ++counters_.hbf_submitted;
             counters_.peak_device_reads = std::max(counters_.peak_device_reads,
-                                                   static_cast<std::uint32_t>(accepted_.size()));
+                                                   static_cast<std::uint32_t>(accepted_.size() - accepted_writes_));
             trace("sdk_accept", flight.targets.front(), page, page_bytes, id);
         }
+    }
+
+    bool wait_for_device(Submit status) {
+        if (status != Submit::busy) return false;
+        if (accepted_.empty()) {
+            const auto retry = device_->retry_at();
+            if (!retry) return false;
+            schedule(*retry, [this] {
+                device_busy_ = false;
+                pump();
+            });
+        }
+        ++counters_.sdk_busy;
+        device_busy_ = true;
+        return true;
+    }
+
+    Port& tx_port() { return config_.tx_in_hbm ? hbm_ : sram_; }
+
+    void start_writebacks() {
+        while (!waiting_tx_.empty() && tx_used_ < config_.tx_capacity) {
+            const auto target = waiting_tx_.front();
+            waiting_tx_.pop_front();
+            auto& write = writebacks_.at(target);
+            write.tx_slot = tx_slots_.acquire(config_.tx_capacity / page_bytes);
+            tx_used_ += page_bytes;
+            counters_.peak_tx_bytes = std::max(counters_.peak_tx_bytes, tx_used_);
+            counters_.writeback_hbm_read += page_bytes;
+            trace("writeback_hbm_read", Route::hbm, write.source, page_bytes);
+            enqueue(hbm_, Route::hbm, write.source, page_bytes, [this, target, slot = write.tx_slot] {
+                counters_.tx_write += page_bytes;
+                trace("tx_write", Route::hbm, slot, page_bytes);
+                enqueue(tx_port(), Route::hbm, slot, page_bytes, [this, target, slot] {
+                    counters_.tx_read += page_bytes;
+                    trace("tx_read", Route::hbm, slot, page_bytes);
+                    enqueue(tx_port(), Route::hbm, slot, page_bytes, [this, target] {
+                        ready_tx_.push_back(target);
+                        submit_queued();
+                    });
+                });
+            });
+        }
+    }
+
+    void submit_writes() {
+        while (!device_busy_ && !ready_tx_.empty() && accepted_.size() < config_.device_credits) {
+            const auto target = ready_tx_.front();
+            const auto id = next_request_id_++;
+            const auto status = device_->submit_write(id, target, now_);
+            if (wait_for_device(status)) break;
+            ready_tx_.pop_front();
+            if (status != Submit::accepted) {
+                schedule(now_, [this, target, id] { finish_writeback(target, id, false); });
+                continue;
+            }
+            accepted_.emplace(id, AcceptedRequest{target, true});
+            ++accepted_writes_;
+            ++counters_.hbf_write_submitted;
+            trace("sdk_write_accept", Route::hbm, target, page_bytes, id);
+        }
+    }
+
+    void finish_writeback(Address target, std::uint64_t id, bool ok) {
+        auto write = writebacks_.extract(target);
+        device_busy_ = false;
+        if (ok) counters_.hbf_write_bytes += page_bytes;
+        else ++counters_.sdk_failures;
+        tx_slots_.release(write.mapped().tx_slot);
+        tx_used_ -= page_bytes;
+        trace(ok ? "sdk_write_ack" : "sdk_write_failure", Route::hbm, target, page_bytes, id);
+        start_writebacks();
+        pump();
+        wake_resources();
+        write.mapped().done(now_, ok);
     }
 
     void collect(Time bound) {
@@ -705,8 +823,11 @@ private:
             }
             const auto accepted = accepted_.extract(complete.id);
             if (accepted.empty()) throw std::logic_error("Completion of unknown Hybrid device request");
-            schedule(complete.time, [this, page = accepted.mapped(), ok = complete.ok] {
-                finish_device(page, ok);
+            const auto request = accepted.mapped();
+            if (request.write) --accepted_writes_;
+            schedule(complete.time, [this, request, complete] {
+                if (request.write) finish_writeback(request.page, complete.id, complete.ok);
+                else finish_device(request.page, complete.ok);
             });
         }
     }
@@ -828,16 +949,20 @@ private:
     std::uint64_t next_replica_generation_ = 1;
     std::uint64_t next_wait_order_ = 0;
     Address rx_used_ = 0;
+    Address tx_used_ = 0;
+    std::size_t accepted_writes_ = 0;
     bool device_busy_ = false;
     // 本地 HBM 与副本共用 HBM 端口，LHB 与中转区共用 SRAM 端口。
     Port hbm_, sram_, gpu_, rx_, hbf_return_;
     Replicas hbm_pages_, lhb_pages_;
     EvictablePages hbm_evictable_, lhb_evictable_;
-    ReplicaSlots hbm_slots_, lhb_slots_;
+    ReplicaSlots hbm_slots_, lhb_slots_, tx_slots_;
     std::map<Address, Source> sources_;
     std::map<Address, Flight> flights_;
     std::map<Address, std::vector<Route>> returning_;
-    std::map<std::uint64_t, Address> accepted_;
+    std::map<std::uint64_t, AcceptedRequest> accepted_;
+    std::map<Address, Writeback> writebacks_;
+    std::deque<Address> waiting_tx_, ready_tx_;
     PendingPages staged_pending_, direct_pending_;
     std::priority_queue<Event, std::vector<Event>, std::greater<Event>> events_;
 };
@@ -865,6 +990,9 @@ Prefetch Memory::try_prefetch(Route route, Address page, Done ready) {
 }
 void Memory::write_local(Address address, Address bytes, Done done) {
     impl_->write_local(address, bytes, std::move(done));
+}
+void Memory::writeback_page(Address hbm_source, Address hbf_target, Done done) {
+    impl_->writeback_page(hbm_source, hbf_target, std::move(done));
 }
 void Memory::schedule(Time at, std::function<void()> action) { impl_->schedule(at, std::move(action)); }
 void Memory::run(Time deadline) { impl_->run(deadline); }

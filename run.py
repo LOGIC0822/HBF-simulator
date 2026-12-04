@@ -14,7 +14,10 @@ from time import perf_counter
 
 
 ROOT = Path(__file__).resolve().parent
-CHAIN = ROOT.parent / "v3-chain-optimization-20261203"
+dependency_root = ROOT.parent
+if not (dependency_root / "v3-chain-optimization-20261203").is_dir():
+    dependency_root = Path("/home/ms-admin/workspace1/yiming")
+CHAIN = Path(os.environ.get("V3_DEPENDENCY_ROOT", dependency_root)).resolve() / "v3-chain-optimization-20261203"
 sys.path.insert(0, str(CHAIN))
 from gpu_simulator.longbench.model_session import CapturedHBMPlan, NativeModel
 from gpu_simulator.longbench.model import GEMMS, HW, sm_slots, tile_from_symbol

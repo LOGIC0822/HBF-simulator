@@ -31,7 +31,10 @@ public:
     virtual ~ReadDevice() = default;
     virtual Address capacity() const = 0;
     virtual Submit submit(std::uint64_t id, Address page, Time now) = 0;
-    // 推进到最早的读完成时刻，最多推进到外层指定的截止时刻。
+    virtual Submit submit_write(std::uint64_t, Address, Time) { return Submit::rejected; }
+    // A buffered device can regain capacity after its last host completion.
+    virtual std::optional<Time> retry_at() { return {}; }
+    // 推进到最早的设备完成时刻，最多推进到外层指定的截止时刻。
     virtual std::vector<DeviceCompletion> advance(Time deadline) = 0;
 };
 
@@ -61,6 +64,8 @@ struct Config {
     std::optional<PortTiming> hbf_return{};
     // HBM 副本地址窗独立于本地逻辑地址；默认从本地窗口末尾对齐后开始。
     std::optional<Address> hbm_replica_base{};
+    Address tx_capacity = 0;
+    bool tx_in_hbm = false;
 };
 
 struct Counters {
@@ -99,6 +104,12 @@ struct Counters {
     std::uint64_t read_segments = 0;
     std::uint64_t port_transfers = 0;
     std::uint64_t port_events = 0;
+    std::uint64_t hbf_write_submitted = 0;
+    std::uint64_t hbf_write_bytes = 0;
+    std::uint64_t writeback_hbm_read = 0;
+    std::uint64_t tx_write = 0;
+    std::uint64_t tx_read = 0;
+    Address peak_tx_bytes = 0;
 };
 
 struct ReplicaLocation {
@@ -154,6 +165,9 @@ public:
     // 只在有空闲资源时预取，不排入无界等待队列，也不因预取驱逐副本。
     Prefetch try_prefetch(Route route, Address page, Done ready);
     void write_local(Address address, Address bytes, Done done);
+    // Write one aligned HBM page to HBF. The caller prepares the source before
+    // submission and keeps it stable through the callback at the device ACK.
+    void writeback_page(Address hbm_source, Address hbf_target, Done done);
     void schedule(Time at, std::function<void()> action);
     void run(Time deadline = no_deadline);
     // 到达消费者完成点即停止，保留尚未处理的设备与外层事件。
