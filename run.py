@@ -169,23 +169,33 @@ def replay(out, mode, length, layer):
         record.update(node_ms=gpu_ms, host_wait_ms=host_ms,
                       sim_hbm_read_bytes=sum(int(r["hbm_local_read"]) for r in rows),
                       sim_hbm_write_bytes=sum(int(r["hbm_local_write"]) for r in rows))
-    if mode in ("control", "split-k", "read-profile"):
+    override_hbm = os.getenv("V3_HBM_CHANNEL_GROUPS") or os.getenv("V3_HBM_TOPOLOGY")
+    if not override_hbm and not os.getenv("V3_GPU_L2_WRITE_BACK") and mode in ("control", "split-k", "read-profile"):
         assert [r for r in ledger if r["phase"] == "prefill"] == historical[:timings[0]["nodes"]]
         if layer is None and mode == "control":
             assert ledger == historical
     (out / "result.json").write_text(json.dumps(dict(mode=mode, sim_only_s=engine_seconds, steps=timings), indent=2) + "\n")
 
 
-def launch(output, mode, length, layer, profile_roles, tag_probe, tag_hint):
+def launch(output, mode, length, layer, profile_roles, tag_probe, tag_hint, hbm_groups, hbm_topology, l2_write_back):
     out = output / str(length) / mode
     out.mkdir(parents=True)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("V3_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("V3_") or k == "V3_DEPENDENCY_ROOT"}
     env.update(V3_CHAIN_REPLAY="stream", V3_CHAIN_ROLES="logits,rope,kv_store,qkv",
                V3_CHAIN_WAVE_WEIGHTS="1", V3_L2_PAGE_LOOKUP_HINT="1")
+    if hbm_groups:
+        env["V3_HBM_CHANNEL_GROUPS"] = " ".join(hbm_groups)
+        (out / "hbm_groups.txt").write_text(env["V3_HBM_CHANNEL_GROUPS"] + "\n")
+    if hbm_topology:
+        config_file = out / "hbm_topology.txt"
+        config_file.write_bytes(hbm_topology.read_bytes())
+        env["V3_HBM_TOPOLOGY"] = str(config_file)
     if tag_probe:
         env["V3_TAG_PROBE"] = "1"
     if tag_hint:
         env["V3_L2_TAG_LOOKUP_HINT"] = "1"
+    if l2_write_back:
+        env["V3_GPU_L2_WRITE_BACK"] = "1"
     if length == 2048:
         env["V3_ATTENTION_SLOT_PARTITIONS"] = str(archive.PILOT / "runs/attention/first-wave-partitions.txt")
     if mode in ("coverage", "coverage-profile"):
@@ -214,6 +224,11 @@ def main():
     parser.add_argument("--profile-roles", nargs="+", choices=("gate_up", "down", "oproj"), default=("gate_up", "down"))
     parser.add_argument("--tag-probe", action="store_true")
     parser.add_argument("--tag-hint", action="store_true")
+    parser.add_argument("--l2-write-back", action="store_true", help="Store in L2 and send dirty sectors to HBM on eviction")
+    hbm = parser.add_mutually_exclusive_group()
+    hbm.add_argument("--hbm-groups", nargs=4, metavar=("GROUPS", "STRIPE_B", "RTW_NS", "WTR_NS"),
+                     help="Use experimental HBM channel-group queues and turnaround delays")
+    hbm.add_argument("--hbm-topology", type=Path, help="Use experimental HBM pseudo-channel queues")
     parser.add_argument("--child", choices=modes, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.child:
@@ -228,7 +243,8 @@ def main():
     jobs = [(mode, length) for mode in args.modes for length in args.length]
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         workers = [pool.submit(launch, args.output.resolve(), mode, length, args.last_layer,
-                               args.profile_roles, args.tag_probe, args.tag_hint)
+                               args.profile_roles, args.tag_probe, args.tag_hint, args.hbm_groups,
+                               args.hbm_topology, args.l2_write_back)
                    for mode, length in jobs]
         for worker in workers:
             worker.result()

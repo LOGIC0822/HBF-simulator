@@ -2,6 +2,8 @@
 
 这份代码用 v3 模拟器回放 Qwen3-8B 的 LongBench 请求，补齐 Prefill 各层的 QKV 和输出投影读取，并用 A100 探针的读速率校准 Decode 的 Gate/Up 和 Down。原实验的对比数据和结论见 [REPORT.md](REPORT.md)。报告里的历史采集路径对应原实验工作区。
 
+`yiming` 分支相对 `yujie` 的模型改动、开关和复现命令见 [设计与使用](DESIGN_YIMING.md)。A100 的逐算子、完整请求配对、宿主机加速及 HBF 联调结果见 [测试与设计审查](VALIDATION_YIMING.md)。
+
 | 路径 | 用途 |
 |---|---|
 | `src/` | C++ 回放、HBM/L2 模型和 CUDA 读带宽探针 |
@@ -46,6 +48,46 @@ python3 -B run.py "$out" --length 2048 --modes coverage-profile --last-layer 0
 ```
 
 结果位于 `$out/2048/coverage-profile/`。先看 `result.json` 里的模拟耗时和 HBM 读写量，逐算子结果在 `model_nodes.csv`，进程用时和内存记录在 `process.time`。
+
+L2 回放在宿主机上按 128 B 行索引扇区，并通过每个 L2 对象的内存池复用存储。回放仍分别处理各扇区的命中、缺失和填充。构建时编译器能找到 `libtcmalloc_minimal.so.4` 就默认链接 TCMalloc，找不到时使用系统分配器。可显式设置 `TCMALLOC_LIB` 指定库路径，或设为 `TCMALLOC_LIB=` 以复现系统分配器对照。L2 跨行合并、局部写入和逐出的回归测试用 `bash build.sh --test-l2` 和 `build/test_l2_storage` 运行。
+
+## HBM 通道组对照
+
+传入 `--hbm-groups 4 256 13.889 6.614` 可开启实验队列，依次指定组数、地址条带字节数、读转写和写转读等待（ns）。每组分配等份 HBM 带宽，按实际 HBM 本地或副本地址分流，分拆的一笔上层请求等所有组返回后完成。当前条带取模是对照用映射，方向切换时序也是试验输入。默认命令继续使用原共享端口。
+
+### HBM 伪通道实验
+
+`--hbm-topology FILE` 启用两级控制器，与 `--hbm-groups` 二选一。每物理通道有两个独立的伪通道数据口，两者共享列命令发射时隙。每个数据口有有限读写队列，按 32 B burst 仲裁。读可以在 staged 写的 burst 之间插入，配置的读批次限制连续发读的次数。命令与数据开始在这一层合并推进，未引入 bank、行状态或 ACT/PRE 时序。
+
+配置文件首行依次为物理通道数、条带字节、每伪通道读队列深度、写队列深度、读批次上限，以及列命令间隔、读转写和写转读的纳秒数。可追加按起始地址排序的十进制地址窗，每行依次为 `begin end first_pseudo_channel pseudo_channels`。区间左闭右开且与条带对齐，从窗内起始伪通道轮转。窗外按全体伪通道轮转。伪通道编号从零开始，编号除以二得到物理通道。地址窗口用于可复现的设计假设或已验证的映射。
+
+首行后还可以各写一项实验选项。
+
+- `page-interleave` 在显式地址窗外用 4 KiB、64 KiB 逻辑页号轮转条带。用于测试跨页步长导致的通道热点，页号属于仿真器地址。
+- `completion-credits` 令 burst 信用在数据服务和配置的传播时延完成后归还。信用用尽时请求留在上游等待。队列深度是实验输入，可以用 `hbm_credit_wait_intervals` 核查是否产生了空闲等待。
+- `effective-read-service` 将 HBM 速率和传播视为 HBM 本地读及 staged 副本读的整体供数成本，直接在该阶段完成后通知 GPU。它与按算子套用 GPU 返回速率的模式互斥。direct SRAM 读仍走 GPU 返回端口。
+- `write-data-completion` 在最后一个写 burst 离开数据口后报告写入完成。该实验用来检验是否需要把实机冷读探针的固定附加延时也计入写入。同数据口后续读取仍遵守写转读间隔。
+
+示例以本机工作区为准。`read.json` 的 1,766 GB/s 来自 A100 80 GB PCIe 的 256 MiB 连续读探针。控制器将这项总带宽预算等分给伪通道。实际回放速率取决于地址分布、排队、方向切换以及 GPU 返回端口。示例中的地址映射、命令间隔、切换时序和仲裁参数用于模拟实验，尚未通过 A100 物理通道验证。队列深度限制控制器内部的准入计数，上游等待区可以继续接收请求。
+
+```bash
+bash build.sh --probe
+out="runs/hbm-topology-$(date +%s%N)"
+mkdir -p "$out"
+printf '%s\n' '40 256 64 64 16 0.661376 13.889 6.614' > "$out/topology.txt"
+python3 -B run.py "$out/replay" --length 2048 \
+  --modes coverage-profile --last-layer 0 --hbm-topology "$out/topology.txt"
+bash build.sh --test-hbm-topology
+for mode in solo same peer independent fairness multi map page-map credits write-data-completion; do
+  build/test_hbm_topology "$mode"
+done
+```
+
+`memory_usage.json` 记录读写 burst、最初等待控制器准入的 burst、各方向的队列峰值和数据段重叠。重叠以每条 GPU 读数据总线为单位累计，在同一段内遇到多个 staged 写只计一次。`model_nodes.csv` 中原有 HBM 字节字段记录提交给 HBM 的有效字节。伪通道模式另记 `hbm_wire_read_bytes` 和 `hbm_wire_write_bytes`，按该节点期间发出的 burst 数乘 32 B 计费。存在后台流量时，burst 可能在提交它的节点之后发出。
+
+Hybrid worker 收到 `V3_HBF_RECEIVER_TRACE=1` 时输出 `hbf_receiver.csv`。该文件用同一飞秒时钟记录 SDK 接受与完成、可选外层端口的发包和发送结束、RX 接收、HBM 副本写提交及发布，以及每个副本首次向 GPU 供数。SDK 事件保留请求编号，副本事件同时保留 HBF 源页、目标页和代号。`hbf_return` 只用于建模 SDK 完成之后单独存在的搬运链路。厂商 SDK 0.2.0 已报告其 HBF 前端的 `wire_bandwidth_GBs`，同一段 HBF 主机传输在端口配置中只应计一次。HBM 物理接收完成要用目标设计的接收端信号另行核对。
+
+`run.py --l2-write-back` 在 demand 回放中启用 GPU L2 先接受写入，脏扇区逐出后送 HBM。和在途回写重叠的 HBM 读片段等待相应写完成，同批其余片段可以先发。这个模式使用 FFN 权重的 L2 tag 回放，以表达权重流造成的逐出。`model_nodes.csv` 记录脏回写提交、完成的字节以及读片段等待次数。`memory_usage.json` 还记录 GPU 写载荷、请求结束仍驻留于 L2 的脏扇区数、峰值在途回写字节。该模型用 32 B 扇区计回写，写回请求进入 HBM 资源模型，L2 写回队列的物理容量仍待验证。
 
 完整回放 2K 和 4K 请求。
 

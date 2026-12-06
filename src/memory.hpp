@@ -14,6 +14,7 @@ using Time = std::uint64_t;  // femtoseconds
 using Address = std::uint64_t;
 constexpr Time fs_per_ns = 1'000'000;
 constexpr Address page_bytes = 4096;
+constexpr Address l2_sector_bytes = 32;
 constexpr Time no_deadline = std::numeric_limits<Time>::max();
 
 enum class Route { hbm, staged, direct };
@@ -44,6 +45,31 @@ struct PortTiming {
     std::uint32_t max_in_flight = 0;  // Zero leaves propagation pipelined without a credit limit.
 };
 
+struct HbmChannelConfig {
+    unsigned groups;
+    Address stripe_bytes;
+    Time read_to_write;
+    Time write_to_read;
+};
+
+struct HbmAddressWindow {
+    Address begin, end;
+    unsigned first_pseudo_channel, pseudo_channels;
+};
+
+struct HbmTopologyConfig {
+    unsigned channels;
+    Address stripe_bytes;
+    unsigned read_queue_bursts, write_queue_bursts, read_batch_bursts;
+    Time command_interval, read_to_write, write_to_read;
+    std::vector<HbmAddressWindow> windows{};
+    bool trace_bursts = false;
+    bool page_interleave = false;
+    bool credit_until_completion = false;
+    bool effective_read_service = false;
+    bool write_data_completion = false;
+};
+
 struct Config {
     PortTiming hbm;
     PortTiming sram;
@@ -66,6 +92,8 @@ struct Config {
     std::optional<Address> hbm_replica_base{};
     Address tx_capacity = 0;
     bool tx_in_hbm = false;
+    std::optional<HbmChannelConfig> hbm_channels{};
+    std::optional<HbmTopologyConfig> hbm_topology{};
 };
 
 struct Counters {
@@ -73,6 +101,10 @@ struct Counters {
     std::uint64_t hbf_read_bytes = 0;
     std::uint64_t hbm_local_read = 0;
     std::uint64_t hbm_local_write = 0;
+    Address hbm_l2_writeback_submitted_bytes = 0;
+    Address hbm_l2_writeback_completed_bytes = 0;
+    std::uint64_t hbm_l2_writeback_read_deferrals = 0;
+    Address peak_hbm_l2_writeback_in_flight_bytes = 0;
     std::uint64_t hbm_replica_read = 0;
     std::uint64_t hbm_replica_write = 0;
     std::uint64_t rx_write = 0;
@@ -104,6 +136,11 @@ struct Counters {
     std::uint64_t read_segments = 0;
     std::uint64_t port_transfers = 0;
     std::uint64_t port_events = 0;
+    std::uint64_t hbm_read_bursts = 0, hbm_write_bursts = 0, hbm_staged_write_bursts = 0;
+    std::uint64_t hbm_upstream_wait_bursts = 0, hbm_direction_switches = 0;
+    unsigned peak_hbm_read_queue = 0, peak_hbm_write_queue = 0;
+    std::uint64_t hbm_credit_wait_intervals = 0;
+    Time hbm_gpu_read_wire_fs = 0, hbm_gpu_read_overlaps_staged_fs = 0;
     std::uint64_t hbf_write_submitted = 0;
     std::uint64_t hbf_write_bytes = 0;
     std::uint64_t writeback_hbm_read = 0;
@@ -165,6 +202,9 @@ public:
     // 只在有空闲资源时预取，不排入无界等待队列，也不因预取驱逐副本。
     Prefetch try_prefetch(Route route, Address page, Done ready);
     void write_local(Address address, Address bytes, Done done);
+    // Retire one dirty GPU L2 sector to HBM. Subsequent overlapping local
+    // reads wait for the write to become visible.
+    void write_l2_sector(Address address);
     // Write one aligned HBM page to HBF. The caller prepares the source before
     // submission and keeps it stable through the callback at the device ACK.
     void writeback_page(Address hbm_source, Address hbf_target, Done done);

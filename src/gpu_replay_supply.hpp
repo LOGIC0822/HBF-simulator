@@ -42,10 +42,11 @@ public:
     using Observer = Memory::Observer;
     using ReadDone = std::function<void(double, bool, std::vector<ReplicaLocation>)>;
     using LocalWrite = std::function<void(Address, Address)>;
+    using Store = std::function<void(Address, Address, Done)>;
 
     GpuReplaySupply(Config config, ReadDevice* device, Route weight_route, Address a_bytes,
                     Address b_bytes, Observer observer, Address c_bytes = 0)
-        : memory(config, device, observer), prefetch_(memory), weight_route(weight_route),
+        : memory(config, device, observer), prefetch_(memory), local_limit(config.hbm_local_bytes), weight_route(weight_route),
           a_bytes(a_bytes), b_bytes(b_bytes), c_bytes(c_bytes ? c_bytes : a_bytes),
           trace(std::move(observer)) {
         if (device) memory.register_source(0, b_bytes);
@@ -154,11 +155,20 @@ public:
     }
 
     void write_local(Address address, Address bytes, Done done) {
+        if (gpu_store) {
+            if (!bytes || address >= local_limit || bytes > local_limit - address || !done)
+                throw std::invalid_argument("Invalid GPU L2 store");
+            gpu_store(address, bytes, std::move(done));
+            return;
+        }
         memory.write_local(address, bytes, [this, address, bytes, done = std::move(done)](Time at, bool ok) {
             if (ok && local_write) local_write(address, bytes);
             done(ns(at), ok);
         });
     }
+
+    void set_gpu_store(Store store) { gpu_store = std::move(store); }
+    void write_l2_sector(Address address) { memory.write_l2_sector(address); }
 
     void read(const gpu_replay::Access& access, Done done) override {
         const auto request = access_of(access);
@@ -210,6 +220,7 @@ private:
 
     Memory memory;
     PrefetchScheduler prefetch_;
+    Address local_limit;
     Route weight_route;
     Address a_bytes;
     Address b_bytes;
@@ -219,6 +230,7 @@ private:
     Route selected_route = weight_route;
     Observer trace;
     LocalWrite local_write;
+    Store gpu_store;
 };
 
 }  // namespace hbf_hybrid

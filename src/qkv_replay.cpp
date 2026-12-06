@@ -1,5 +1,6 @@
 #include "attention_trace_replay.hpp"
 #include "gpu_l2.hpp"
+#include "hbm_topology.hpp"
 #include "systemc_device.hpp"
 
 #include <systemc>
@@ -1333,7 +1334,7 @@ GpuAccess matrix_region(GpuAccess base, unsigned row, unsigned rows, unsigned co
 
 unsigned run_decode_splitk(GpuReplaySupply& supply, Cache& cache, GpuAccess input, GpuAccess weight,
                            GpuAccess output, unsigned n, unsigned k, unsigned splits, const GemmGeometry& tile,
-                           unsigned sms, double delay, GpuCacheStats& stats) {
+                           unsigned sms, bool address_dependent_hbm, double delay, GpuCacheStats& stats) {
     require(tile.gy == 1 && tile.gx == ceil_div(n, tile.tn) && tile.ctas && tile.wave_depth &&
             k % (splits * tile.tk) == 0 && n % tile.tn == 0 && weight.route == Route::hbm,
             "Unsupported resident Decode Split-K geometry");
@@ -1363,8 +1364,13 @@ unsigned run_decode_splitk(GpuReplaySupply& supply, Cache& cache, GpuAccess inpu
                 visit_cohorts([&](unsigned z, unsigned first_column, unsigned columns) {
                     const auto k_first = z*split_width + panel*tile.tk;
                     group_read(cache, matrix_region(input, 0, 1, k_first, tile.tk, k), false, stats, pending);
-                    // The aggregate local HBM port is address independent. A tile's
-                    // exact B bytes use the same contiguous bypass transfer as before.
+                    if (address_dependent_hbm) {
+                        group_read(cache, matrix_region(weight, first_column, columns, k_first, tile.tk, k),
+                                   true, stats, pending);
+                        return;
+                    }
+                    // The aggregate local HBM port can pack a tile's bytes into one
+                    // contiguous bypass transfer because it does not route by address.
                     const auto offset = (Address(z)*n*split_width + Address(first_column)*split_width +
                                          Address(panel)*columns*tile.tk)*element_bytes;
                     auto bytes = weight;
@@ -1773,7 +1779,9 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     const bool service = mode == "model-hybrid-service" || compact_local_l2 || demand;
     const auto chain_replay = service ? chain_replay_mode() : ChainReplay::legacy;
     const auto chain_roles = chain_replay == ChainReplay::legacy ? std::set<std::string>{} : chain_replay_roles();
-    const bool cold_weight_waves = service && std::getenv("V3_CHAIN_WAVE_WEIGHTS");
+    const bool l2_write_back = std::getenv("V3_GPU_L2_WRITE_BACK");
+    require(!l2_write_back || demand, "GPU L2 writeback requires demand replay");
+    const bool cold_weight_waves = service && !l2_write_back && std::getenv("V3_CHAIN_WAVE_WEIGHTS");
     const bool prefill_qkv_all = service && std::getenv("V3_PREFILL_QKV_ALL");
     bool prefetch_enabled = mode == "model-hybrid-read-prefetch";
     const bool dispatch = service || prefetch_enabled || mode == "model-hybrid-read-dispatch";
@@ -1802,6 +1810,50 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     const auto kv_end = scratch_end + layers*layer_bytes;
     const auto local_weights_end = kv_end + local_weights;
     auto config = memory_config(hardware, local_weights_end, replicas, credits);
+    if (const char* channels = std::getenv("V3_HBM_CHANNEL_GROUPS")) {
+        std::istringstream input(channels);
+        HbmChannelConfig groups{};
+        double read_to_write, write_to_read;
+        require(bool(input >> groups.groups >> groups.stripe_bytes >> read_to_write >> write_to_read),
+                "Expected HBM channel groups, stripe bytes, read-to-write ns and write-to-read ns");
+        input >> std::ws;
+        require(input.eof(), "Unexpected HBM channel group fields");
+        groups.read_to_write = GpuReplaySupply::ticks(read_to_write);
+        groups.write_to_read = GpuReplaySupply::ticks(write_to_read);
+        config.hbm_channels = groups;
+    }
+    if (const char* topology = std::getenv("V3_HBM_TOPOLOGY")) {
+        std::ifstream input(topology);
+        HbmTopologyConfig controller{};
+        double cmd, read_to_write, write_to_read;
+        require(bool(input >> controller.channels >> controller.stripe_bytes >> controller.read_queue_bursts >>
+                     controller.write_queue_bursts >> controller.read_batch_bursts >> cmd >> read_to_write >>
+                     write_to_read), "Expected HBM topology header followed by optional address windows");
+        controller.command_interval = GpuReplaySupply::ticks(cmd);
+        controller.read_to_write = GpuReplaySupply::ticks(read_to_write);
+        controller.write_to_read = GpuReplaySupply::ticks(write_to_read);
+        while (input >> std::ws && !input.eof()) {
+            if (input.peek() >= 'a' && input.peek() <= 'z') {
+                std::string option;
+                input >> option;
+                if (option == "page-interleave" && !controller.page_interleave) controller.page_interleave = true;
+                else if (option == "completion-credits" && !controller.credit_until_completion)
+                    controller.credit_until_completion = true;
+                else if (option == "effective-read-service" && !controller.effective_read_service)
+                    controller.effective_read_service = true;
+                else if (option == "write-data-completion" && !controller.write_data_completion)
+                    controller.write_data_completion = true;
+                else require(false, "Unknown or repeated HBM topology option");
+                continue;
+            }
+            HbmAddressWindow window{};
+            require(bool(input >> window.begin >> window.end >> window.first_pseudo_channel >> window.pseudo_channels),
+                    "Expected begin, end, first pseudo-channel and pseudo-channel count for HBM window");
+            controller.windows.push_back(window);
+        }
+        config.hbm_topology = std::move(controller);
+    }
+    const bool address_dependent_hbm = config.hbm_channels || config.hbm_topology;
     std::vector<bool> address_qkv(layers);
     bool host_events = false;
     PrefetchConfig prefetch_config;
@@ -1844,6 +1896,8 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
         require(bool(std::cin >> host_events), "Invalid host event mode");
     }
     if (service) require(bool(std::cin >> calibrated_attention >> prefetch_enabled), "Invalid service features");
+    require(!address_dependent_hbm || !calibrated_attention,
+            "Byte-only calibrated Attention cannot be routed by HBM address");
     if (demand) require(bool(std::cin >> compact_local_l2), "Invalid compact local L2 flag");
     if (prefetch_enabled) {
         require(bool(std::cin >> prefetch_config.lookahead_layers >> prefetch_config.pages_per_layer >>
@@ -1934,6 +1988,8 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     if (remote_reserved) device = std::make_unique<SystemCDevice>();
     std::unordered_map<std::string, double> decode_return_rates;
     if (const char* profile = std::getenv("V3_DECODE_HBM_RETURN_PROFILE")) {
+        require(!(config.hbm_topology && config.hbm_topology->effective_read_service),
+                "Effective HBM read service and per-kernel return profiles are mutually exclusive");
         require(service && !device && config.gpu_return.max_in_flight,
                 "Decode HBM return profile needs local service with tracked in-flight returns");
         std::ifstream input(profile);
@@ -1949,6 +2005,8 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     unsigned iteration = 0;
     std::ofstream page_trace;
     std::ofstream prefetch_trace;
+    std::ofstream receiver_trace;
+    std::unordered_set<std::uint64_t> receiver_reads;
     if (prefetch_enabled) {
         prefetch_trace.open(std::string(argv[5]) + "/prefetch_events.csv");
         require(bool(prefetch_trace), "Could not open prefetch trace");
@@ -1959,6 +2017,11 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
         page_trace.open(std::string(argv[5]) + "/sdk_pages.csv");
         require(bool(page_trace), "Could not open SDK page trace");
         page_trace << "step,event,request_id,page,bytes,time_fs\n";
+        if (std::getenv("V3_HBF_RECEIVER_TRACE")) {
+            receiver_trace.open(std::string(argv[5]) + "/hbf_receiver.csv");
+            require(bool(receiver_trace), "Could not open HBF receiver trace");
+            receiver_trace << "step,event,route,time_fs,source_page,target_page,generation,address,bytes,request_id\n";
+        }
         observe = [&](const TraceEvent& event) {
             const std::string_view kind(event.event);
             if (kind == "sdk_accept" || kind == "sdk_complete" || kind == "sdk_failure") {
@@ -1969,6 +2032,22 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                 prefetch_trace << iteration << ',' << kind << ','
                                << (event.route == Route::staged ? "staged" : "direct") << ','
                                << event.address << ',' << event.bytes << ',' << event.time << '\n';
+            }
+            if (receiver_trace.is_open() && event.route != Route::hbm &&
+                (kind == "sdk_accept" || kind == "sdk_complete" || kind == "hbf_return_start" || kind == "hbf_return_end" ||
+                 kind == "rx_filled" || kind == "hbm_replica_write_submit" || kind == "hbm_replica_ready" ||
+                 kind == "lhb_page_ready" || kind == "gpu_data_ready")) {
+                if (kind == "gpu_data_ready" && event.replica &&
+                    !receiver_reads.insert(event.replica->generation).second) return;
+                receiver_trace << iteration << ',' << kind << ','
+                               << (event.route == Route::staged ? "staged" : "direct") << ',' << event.time << ',';
+                if (event.replica)
+                    receiver_trace << event.replica->source_page << ',' << event.replica->target_page << ','
+                                   << event.replica->generation;
+                else receiver_trace << event.address << ",,";
+                receiver_trace << ',' << event.address << ',' << event.bytes << ',';
+                if (kind == "sdk_accept" || kind == "sdk_complete") receiver_trace << event.request_id;
+                receiver_trace << '\n';
             }
         };
     }
@@ -2002,7 +2081,7 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     }
     const auto peer_hit_ns = a100_l2_peer_hit_cycles * 1000 / hardware.sm_mhz;
     Cache cache(a100_l2_bytes, hardware.l2_lookup, hardware.l2_rate, supply, service, false, service,
-                geometry, peer_hit_ns);
+                geometry, peer_hit_ns, l2_write_back);
     QkvPrefetch prefetch(supply, prefetch_config, layer_routes, address_qkv, ceiling.b_bytes());
     std::vector<unsigned> slots;
     std::vector<bool> active_slot(kv_capacity);
@@ -2043,6 +2122,8 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
         "attention_k_hbm_bytes,attention_v_hbm_bytes,attention_stack_hbm_bytes,attention_other_hbm_bytes,"
         "attention_key_wait_cta_ns,attention_value_wait_cta_ns,attention_post_pv_wait_cta_ns";
     if (local_l1) trace << ",attention_trace_l1_stack_requests,attention_trace_l1_stack_hits";
+    if (config.hbm_topology) trace << ",hbm_wire_read_bytes,hbm_wire_write_bytes";
+    if (l2_write_back) trace << ",hbm_l2_writeback_submitted_bytes,hbm_l2_writeback_completed_bytes,hbm_l2_writeback_read_deferrals";
     trace << '\n' << std::setprecision(15);
     std::ofstream budget(std::string(argv[5]) + "/memory_budget.json");
     const auto hbm_weight_bytes = weights + local_weights - remote_reserved - local_prefix;
@@ -2402,7 +2483,7 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                 groups = run_single_wave_gemm(supply, cache, local_view(input, shape.m*input_bytes),
                     find_object(objects, index, role).access, local_view(output, write),
                     shape.m, output_bytes/element_bytes, input_bytes/element_bytes, async_gemm_splits,
-                    gemm, async_gemm_stages, async_gemm_stream_weights, delay, node_cache);
+                    gemm, async_gemm_stages, async_gemm_stream_weights && !address_dependent_hbm, delay, node_cache);
             } else if (decode && gemm.tm) {
                 const auto bytes_per_split = 2*ffn_vector_bytes;
                 require(!(accumulator_read % bytes_per_split) && write == bytes_per_split + accumulator_read,
@@ -2410,7 +2491,7 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                 groups = run_decode_splitk(supply, cache, local_view(buffers.normalized, q_vector_bytes),
                     find_object(objects, index, role).access, local_view(buffers.gate, bytes_per_split),
                     bytes_per_split/element_bytes, q_vector_bytes/element_bytes, write/bytes_per_split,
-                    gemm, hw.sms, delay, node_cache);
+                    gemm, hw.sms, address_dependent_hbm, delay, node_cache);
             } else if (gemm.tm) {
                 const auto projection = role == "oproj";
                 const auto down = role == "down";
@@ -2498,6 +2579,17 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                       << ',' << attention_timing.post_pv_wait_ns;
             }
             if (local_l1) trace << ',' << traced_stack_l1_requests << ',' << traced_stack_l1_hits;
+            if (config.hbm_topology) {
+                const auto& after = supply.counters();
+                trace << ',' << (after.hbm_read_bursts - before.hbm_read_bursts) * HbmTopology::burst_bytes
+                      << ',' << (after.hbm_write_bursts - before.hbm_write_bursts) * HbmTopology::burst_bytes;
+            }
+            if (l2_write_back) {
+                const auto& after = supply.counters();
+                trace << ',' << after.hbm_l2_writeback_submitted_bytes - before.hbm_l2_writeback_submitted_bytes
+                      << ',' << after.hbm_l2_writeback_completed_bytes - before.hbm_l2_writeback_completed_bytes
+                      << ',' << after.hbm_l2_writeback_read_deferrals - before.hbm_l2_writeback_read_deferrals;
+            }
             trace << '\n';
         }
 #ifdef V3_OPROJ_PREFIX_PROBE
@@ -2516,6 +2608,7 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     }
     supply.drain();
     if (page_trace.is_open()) require(bool(page_trace.flush()), "Could not write SDK page trace");
+    if (receiver_trace.is_open()) require(bool(receiver_trace.flush()), "Could not write HBF receiver trace");
     if (prefetch_enabled) require(bool(prefetch_trace.flush()), "Could not write prefetch trace");
     const auto& counts = supply.counters();
     std::ofstream resources(std::string(argv[5]) + "/memory_usage.json");
@@ -2533,6 +2626,27 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
               << ",\n  \"read_segments\": " << counts.read_segments
               << ",\n  \"port_transfers\": " << counts.port_transfers
               << ",\n  \"port_events\": " << counts.port_events;
+    if (config.hbm_topology) {
+        resources << ",\n  \"hbm_read_bursts\": " << counts.hbm_read_bursts
+                  << ",\n  \"hbm_write_bursts\": " << counts.hbm_write_bursts
+                  << ",\n  \"hbm_staged_write_bursts\": " << counts.hbm_staged_write_bursts
+                  << ",\n  \"hbm_upstream_wait_bursts\": " << counts.hbm_upstream_wait_bursts
+                  << ",\n  \"hbm_direction_switches\": " << counts.hbm_direction_switches
+                  << ",\n  \"peak_hbm_read_queue\": " << counts.peak_hbm_read_queue
+                  << ",\n  \"peak_hbm_write_queue\": " << counts.peak_hbm_write_queue
+                  << ",\n  \"hbm_gpu_read_wire_fs\": " << counts.hbm_gpu_read_wire_fs
+                  << ",\n  \"hbm_gpu_read_overlaps_staged_fs\": " << counts.hbm_gpu_read_overlaps_staged_fs;
+        if (config.hbm_topology->credit_until_completion)
+            resources << ",\n  \"hbm_credit_wait_intervals\": " << counts.hbm_credit_wait_intervals;
+    }
+    if (l2_write_back) {
+        resources << ",\n  \"gpu_l2_store_payload_bytes\": " << cache.stored_bytes()
+                  << ",\n  \"gpu_l2_dirty_resident_sectors\": " << cache.dirty_sectors()
+                  << ",\n  \"hbm_l2_writeback_submitted_bytes\": " << counts.hbm_l2_writeback_submitted_bytes
+                  << ",\n  \"hbm_l2_writeback_completed_bytes\": " << counts.hbm_l2_writeback_completed_bytes
+                  << ",\n  \"hbm_l2_writeback_read_deferrals\": " << counts.hbm_l2_writeback_read_deferrals
+                  << ",\n  \"peak_hbm_l2_writeback_in_flight_bytes\": " << counts.peak_hbm_l2_writeback_in_flight_bytes;
+    }
     if (prefetch_enabled) {
         resources << ",\n  \"prefetch_issued\": " << counts.prefetch_issued
                   << ",\n  \"prefetch_ready\": " << counts.prefetch_ready

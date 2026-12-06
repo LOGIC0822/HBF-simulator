@@ -4,10 +4,12 @@
 #include "gpu_l2_tags.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <deque>
 #include <list>
 #include <map>
+#include <memory_resource>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,7 +26,7 @@ class GpuL2 {
 public:
     GpuL2(Address capacity, double lookup_ns, double bytes_per_ns, GpuReplaySupply& supply,
           bool write_allocate = false, bool compact_local = false, bool count_sectors = false,
-          std::optional<GpuL2Geometry> geometry = {}, double remote_hit_ns = 0)
+          std::optional<GpuL2Geometry> geometry = {}, double remote_hit_ns = 0, bool write_back = false)
         : capacity_(capacity), lookup_ns_(lookup_ns), bytes_per_ns_(bytes_per_ns), remote_hit_ns_(remote_hit_ns),
           supply(supply),
           compact_local_(!geometry && compact_local && capacity >= page_bytes), count_sectors_(count_sectors) {
@@ -34,14 +36,23 @@ public:
             throw std::invalid_argument("Invalid GPU L2 resources");
         }
         if (geometry) tags_.emplace(capacity, *geometry);
+        if (write_back && (!write_allocate || compact_local_ || capacity < sector_bytes))
+            throw std::invalid_argument("GPU L2 writeback requires sector storage and write allocation");
         supply.set_replica_evicted([this](ReplicaLocation location) { invalidate(location.generation); });
         supply.set_local_write([this, write_allocate](Address address, Address bytes) {
             discard(address, address + bytes);
             if (write_allocate) prime({Route::hbm, address, bytes});
         });
+        if (write_back) {
+            supply.set_gpu_store([this](Address address, Address bytes, gpu_replay::Supply::Done done) {
+                store(address, bytes);
+                this->supply.schedule(this->supply.now(), [done = std::move(done)](double at) { done(at, true); });
+            });
+        }
     }
 
     ~GpuL2() {
+        supply.set_gpu_store({});
         supply.set_replica_evicted({});
         supply.set_local_write({});
     }
@@ -51,6 +62,8 @@ public:
     Address resident_bytes() const { return occupancy; }
     Address capacity_bytes() const { return capacity_; }
     Address evicted_sectors() const { return evicted_sectors_; }
+    Address stored_bytes() const { return stored_bytes_; }
+    Address dirty_sectors() const { return dirty_sectors_; }
     void set_replication(GpuL2Replication replication) {
         if (!tags_) throw std::logic_error("Cross-partition replication requires GPU L2 tags");
         tags_->set_replication(replication);
@@ -70,7 +83,7 @@ public:
     void discard_packet(GpuAccess access) {
         if (!access.valid()) throw std::invalid_argument("Invalid GPU L2 address range");
         visit_access(access, [this](Key key, Mask mask) {
-            if (auto it = entries.find(key); it != entries.end()) discard_bits(it, mask);
+            if (auto* sector = find_sector(key)) discard_bits(key, *sector, mask);
         }, [this](Address base) {
             if (auto it = blocks.find(base); it != blocks.end()) erase_block(it);
             return local_pages.find(base) == local_pages.end();
@@ -144,7 +157,7 @@ public:
 
 private:
     using Mask = std::uint32_t;
-    static constexpr Address sector_bytes = 32;
+    static constexpr Address sector_bytes = l2_sector_bytes;
     static_assert(page_bytes % sector_bytes == 0);
     struct Key {
         Route route;
@@ -169,22 +182,33 @@ private:
         Fill* operation;
         Mask mask;
     };
+    using Recency = std::pmr::list<Key>;
+
     struct Sector {
+        explicit Sector(std::pmr::memory_resource* resource) : pending(resource) {}
+
         Mask valid = 0;
+        Mask dirty = 0;
         std::uint64_t generation = 0;
-        std::list<Key>::iterator position;
-        std::vector<Pending> pending;
+        Recency::iterator position;
+        std::pmr::vector<Pending> pending;
     };
     // A local block represents consecutive LRU positions within a page, or
     // an entire page waiting on one fill. Partial accesses expand it to sectors.
     struct Block {
         Fill* pending;
         Address first = 0;
-        std::list<Key>::iterator position{};
+        Recency::iterator position{};
     };
-    using Entries = std::unordered_map<Key, Sector, KeyHash>;
-    using Blocks = std::unordered_map<Address, Block>;
-    using LocalPages = std::map<Address, unsigned>;
+    static constexpr Address sectors_per_line = GpuL2Tags::line_bytes / sector_bytes;
+    // The host index groups neighboring sectors. Each sector retains its own fill and validity.
+    struct SectorLine {
+        std::array<std::optional<Sector>, sectors_per_line> sectors;
+        unsigned occupied = 0;
+    };
+    using Entries = std::pmr::unordered_map<Key, SectorLine, KeyHash>;
+    using Blocks = std::pmr::unordered_map<Address, Block>;
+    using LocalPages = std::pmr::map<Address, unsigned>;
 
     LocalPages::iterator lookup_local_page(Address base, bool insert) {
         // Consecutive sectors often belong to the same page. This remembers
@@ -201,18 +225,56 @@ private:
         local_pages.erase(it);
     }
 
-    Sector& entry(Key key) {
-        auto [it, inserted] = entries.try_emplace(key);
-        if (inserted && key.route == Route::hbm) ++lookup_local_page(page(key), true)->second;
-        return it->second;
+    static Key line_key(Key key) {
+        return {key.route, key.base - key.base % GpuL2Tags::line_bytes};
     }
 
-    void erase(Entries::iterator it) {
-        if (it->first.route == Route::hbm) {
-            auto local = lookup_local_page(page(it->first), false);
+    static auto& slot(SectorLine& line, Key key) {
+        return line.sectors[(key.base / sector_bytes) % sectors_per_line];
+    }
+
+    SectorLine* find_line(Key key) {
+        const auto line = line_key(key);
+        if (recent_line_ && recent_key_ == line) return recent_line_;
+        const auto it = entries.find(line);
+        if (it == entries.end()) return nullptr;
+        recent_key_ = line;
+        return recent_line_ = &it->second;
+    }
+
+    Sector* find_sector(Key key) {
+        auto* line = find_line(key);
+        if (!line) return nullptr;
+        auto& sector = slot(*line, key);
+        return sector ? &*sector : nullptr;
+    }
+
+    Sector& entry(Key key) {
+        const auto line = line_key(key);
+        if (!recent_line_ || !(recent_key_ == line)) {
+            recent_line_ = &entries.try_emplace(line).first->second;
+            recent_key_ = line;
+        }
+        auto& sector = slot(*recent_line_, key);
+        if (!sector) {
+            sector.emplace(&storage_);
+            ++recent_line_->occupied;
+            if (key.route == Route::hbm) ++lookup_local_page(page(key), true)->second;
+        }
+        return *sector;
+    }
+
+    void erase(Key key) {
+        if (key.route == Route::hbm) {
+            auto local = lookup_local_page(page(key), false);
             if (--local->second == 0) erase_local_page(local);
         }
-        entries.erase(it);
+        auto* line = find_line(key);
+        slot(*line, key).reset();
+        if (--line->occupied == 0) {
+            recent_line_ = nullptr;
+            entries.erase(line_key(key));
+        }
     }
 
     static Mask bits(Address offset, Address length) {
@@ -245,6 +307,27 @@ private:
                 }
             }
         }
+    }
+
+    void store(Address address, Address bytes) {
+        GpuAccess access{Route::hbm, address, bytes};
+        if (!access.valid()) throw std::invalid_argument("Invalid GPU L2 store span");
+        stored_bytes_ += bytes;
+        visit_access(access, [this](Key key, Mask mask) {
+            auto& sector = entry(key);
+            if (tags_) tags_->discard(key.route, key.base, mask);
+            for (auto& pending : sector.pending) pending.mask &= ~mask;
+            fill(key, sector, mask, {});
+            if (!sector.dirty) ++dirty_sectors_;
+            sector.dirty |= mask;
+        }, [](Address) { return false; });
+    }
+
+    void write_dirty(Key key, Sector& sector, Mask lost) {
+        if (!(sector.dirty & lost)) return;
+        supply.write_l2_sector(key.base);
+        sector.dirty = 0;
+        --dirty_sectors_;
     }
 
     Block& new_block(Address base, Fill* pending) {
@@ -311,14 +394,16 @@ private:
 
     auto tag_eviction() {
         return [this](Route route, Address base, Mask mask) {
-            auto it = entries.find({route, base});
-            if (it == entries.end()) throw std::logic_error("Evicted GPU L2 tag has no data");
-            auto& sector = it->second;
+            const Key key{route, base};
+            auto* found = find_sector(key);
+            if (!found) throw std::logic_error("Evicted GPU L2 tag has no data");
+            auto& sector = *found;
+            write_dirty(key, sector, mask);
             if (sector.valid & ~mask) sector.valid &= ~mask;
             else {
-                evict(it->first, sector);
+                evict(key, sector);
                 ++evicted_sectors_;
-                if (sector.pending.empty()) erase(it);
+                if (sector.pending.empty()) erase(key);
             }
         };
     }
@@ -456,9 +541,9 @@ private:
     }
 
     void complete_sector(Key key, Fill& operation, std::optional<ReplicaLocation> replica) {
-        auto it = entries.find(key);
-        if (it == entries.end()) return;
-        auto& sector = it->second;
+        auto* found = find_sector(key);
+        if (!found) return;
+        auto& sector = *found;
         auto pending = std::find_if(sector.pending.begin(), sector.pending.end(),
                                     [&](const Pending& p) { return p.operation == &operation; });
         if (pending == sector.pending.end()) return;
@@ -466,22 +551,23 @@ private:
         sector.pending.erase(pending);
         if (key.route != Route::staged) fill(key, sector, mask, {}, operation.replica_partition);
         else if (replica) fill(key, sector, mask, replica, operation.replica_partition);
-        if (!sector.valid && sector.pending.empty()) erase(it);
+        if (!sector.valid && sector.pending.empty()) erase(key);
     }
 
     void invalidate(std::uint64_t generation) {
         auto found = by_replica.find(generation);
         while (found != by_replica.end()) {
             const auto key = *found->second.begin();
-            auto it = entries.find(key);
-            if (tags_) tags_->discard(key.route, key.base, it->second.valid);
-            evict(key, it->second);
-            if (it->second.pending.empty()) erase(it);
+            auto& sector = *find_sector(key);
+            if (tags_) tags_->discard(key.route, key.base, sector.valid);
+            evict(key, sector);
+            if (sector.pending.empty()) erase(key);
             found = by_replica.find(generation);
         }
     }
 
     void evict(Key key, Sector& sector) {
+        write_dirty(key, sector, sector.valid);
         if (sector.generation) {
             auto refs = by_replica.find(sector.generation);
             refs->second.erase(key);
@@ -493,14 +579,14 @@ private:
         sector.valid = 0;
     }
 
-    void discard_bits(Entries::iterator it, Mask mask) {
-        auto& sector = it->second;
-        if (tags_ && (sector.valid & mask)) tags_->discard(it->first.route, it->first.base, mask);
-        if ((sector.valid & mask) && !(sector.valid & ~mask)) evict(it->first, sector);
+    void discard_bits(Key key, Sector& sector, Mask mask) {
+        write_dirty(key, sector, mask);
+        if (tags_ && (sector.valid & mask)) tags_->discard(key.route, key.base, mask);
+        if ((sector.valid & mask) && !(sector.valid & ~mask)) evict(key, sector);
         else sector.valid &= ~mask;
         // 旧请求仍可完成。写完成后发起的读取不会加入写前的在途填充。
         for (auto& pending : sector.pending) pending.mask &= ~mask;
-        if (!sector.valid && sector.pending.empty()) erase(it);
+        if (!sector.valid && sector.pending.empty()) erase(key);
     }
 
     void make_room(Address bytes) {
@@ -523,9 +609,9 @@ private:
                     occupancy -= remove;
                 }
             } else {
-                auto it = entries.find(victim);
-                evict(victim, it->second);
-                if (it->second.pending.empty()) erase(it);
+                auto& sector = *find_sector(victim);
+                evict(victim, sector);
+                if (sector.pending.empty()) erase(victim);
             }
         }
     }
@@ -563,13 +649,19 @@ private:
     bool count_sectors_;
     std::optional<GpuL2Tags> tags_;
     Address evicted_sectors_ = 0;
-    Entries entries;
-    Blocks blocks;
-    LocalPages local_pages;
+    Address stored_bytes_ = 0, dirty_sectors_ = 0;
+    // Cache nodes and pending masks are recycled within the single-threaded replay.
+    std::pmr::unsynchronized_pool_resource storage_;
+    Entries entries{&storage_};
+    // References survive rehash. erase() clears this hint before destroying the line.
+    Key recent_key_{};
+    SectorLine* recent_line_ = nullptr;
+    Blocks blocks{&storage_};
+    LocalPages local_pages{&storage_};
     LocalPages::iterator last_page_ = local_pages.end();
     const bool use_page_hint_ = std::getenv("V3_L2_PAGE_LOOKUP_HINT") != nullptr;
     std::unordered_map<std::uint64_t, std::unordered_set<Key, KeyHash>> by_replica;
-    std::list<Key> lru;
+    Recency lru{&storage_};
     Address occupancy = 0;
     double free = 0;
 };

@@ -1,4 +1,5 @@
 #include "memory.hpp"
+#include "hbm_topology.hpp"
 
 #include <algorithm>
 #include <array>
@@ -63,6 +64,23 @@ struct Port {
     std::deque<Transfer> queue;
     bool busy = false;
     std::uint32_t in_flight = 0;
+    std::function<void()> wake{};
+    unsigned trace_id = 0;
+};
+
+using Direction = HbmDirection;
+
+struct ChannelTransfer {
+    std::uint64_t order;
+    Transfer transfer;
+};
+
+struct HbmChannel {
+    Port port;
+    std::array<std::deque<ChannelTransfer>, 2> queues;
+    std::optional<Direction> last_direction{};
+    Time last_wire_end = 0;
+    bool turn_wakeup = false;
 };
 
 bool valid_port(PortTiming timing, bool allow_zero_rate) {
@@ -181,6 +199,25 @@ public:
             config.tx_capacity % page_bytes || (config.tx_capacity && !device) ||
             (device && !config.device_credits)) {
             throw std::invalid_argument("Invalid Hybrid memory configuration");
+        }
+        if (const auto channels = config.hbm_channels) {
+            if (!channels->groups || channels->groups > 40 || channels->stripe_bytes < 32 ||
+                channels->stripe_bytes > page_bytes || page_bytes % channels->stripe_bytes)
+                throw std::invalid_argument("HBM channel groups require a sector-aligned stripe dividing a page");
+            auto timing = config.hbm;
+            timing.bytes_per_ns /= channels->groups;
+            hbm_channels_.resize(channels->groups);
+            for (unsigned i = 0; i < hbm_channels_.size(); ++i) {
+                auto& channel = hbm_channels_[i];
+                channel.port = Port{timing, "hbm_group_start", "hbm_group_end", {}};
+                channel.port.trace_id = i;
+                channel.port.wake = [this, i] { start_channel(hbm_channels_[i]); };
+            }
+        }
+        if (config.hbm_topology) {
+            if (config.hbm_channels) throw std::invalid_argument("Select one HBM controller model");
+            topology_.emplace(*config.hbm_topology, config.hbm, now_, counters_,
+                [this](Time at, std::function<void()> work) { schedule(at, std::move(work)); }, observer_);
         }
         tx_slots_.base = config.lhb_capacity + config.rx_capacity;
         const auto staged_pages = page_limit(Route::staged);
@@ -360,8 +397,26 @@ public:
         require_range(address, bytes, config_.hbm_local_bytes);
         if (!done) throw std::invalid_argument("Hybrid write needs a completion callback");
         counters_.hbm_local_write += bytes;
-        enqueue(hbm_, Route::hbm, address, bytes, [this, done = std::move(done)] {
+        enqueue_hbm(Direction::write, Route::hbm, address, bytes, [this, done = std::move(done)] {
             done(now_, true);
+        });
+    }
+
+    void write_l2_sector(Address address) {
+        require_range(address, l2_sector_bytes, config_.hbm_local_bytes);
+        if (address % l2_sector_bytes) throw std::invalid_argument("Unaligned GPU L2 writeback");
+        ++dirty_writes_[address].pending;
+        counters_.hbm_l2_writeback_submitted_bytes += l2_sector_bytes;
+        auto& peak = counters_.peak_hbm_l2_writeback_in_flight_bytes;
+        peak = std::max(peak, counters_.hbm_l2_writeback_submitted_bytes - counters_.hbm_l2_writeback_completed_bytes);
+        write_local(address, l2_sector_bytes, [this, address](Time at, bool ok) {
+            if (!ok) throw std::runtime_error("GPU L2 writeback failed");
+            counters_.hbm_l2_writeback_completed_bytes += l2_sector_bytes;
+            auto write = dirty_writes_.find(address);
+            if (--write->second.pending) return;
+            auto waiters = std::move(write->second.waiters);
+            dirty_writes_.erase(write);
+            for (auto& waiter : waiters) schedule(at, std::move(waiter));
         });
     }
 
@@ -389,6 +444,7 @@ public:
 
     void set_hbm_gpu_return_rate(double bytes_per_ns) {
         if (device_ || gpu_.busy || gpu_.in_flight || !gpu_.queue.empty() ||
+            (config_.hbm_topology && config_.hbm_topology->effective_read_service) ||
             !std::isfinite(bytes_per_ns) || bytes_per_ns < 0)
             throw std::invalid_argument("HBM-only return adjustment requires a drained GPU port");
         gpu_.timing.bytes_per_ns = bytes_per_ns;
@@ -404,10 +460,20 @@ public:
 
 private:
     void read_hbm(Address address, Address bytes, Done done) {
+        if (!dirty_writes_.empty()) {
+            auto write = dirty_writes_.lower_bound(address - address % l2_sector_bytes);
+            if (write != dirty_writes_.end() && write->first < address + bytes) {
+                ++counters_.hbm_l2_writeback_read_deferrals;
+                write->second.waiters.push_back([this, address, bytes, done = std::move(done)]() mutable {
+                    read_hbm(address, bytes, std::move(done));
+                });
+                return;
+            }
+        }
         counters_.hbm_local_read += bytes;
-        enqueue(hbm_, Route::hbm, address, bytes, [this, address, bytes, done = std::move(done)] {
+        enqueue_hbm(Direction::read, Route::hbm, address, bytes, [this, address, bytes, done = std::move(done)] {
             return_to_gpu(Route::hbm, address, bytes, done);
-        });
+        }, {}, {}, true);
     }
 
     bool advance_one(Time deadline) {
@@ -443,6 +509,88 @@ private:
         start(port);
     }
 
+    void enqueue_hbm(Direction direction, Route route, Address address, Address bytes, std::function<void()> done,
+                     std::function<bool()> background = {}, std::optional<ReplicaLocation> replica = {},
+                     bool gpu_read = false) {
+        if (topology_) {
+            topology_->enqueue(direction, route, address, bytes, std::move(done), std::move(background), replica, gpu_read);
+            return;
+        }
+        if (hbm_channels_.empty()) {
+            enqueue(hbm_, route, address, bytes, std::move(done), std::move(background), replica);
+            return;
+        }
+        const auto stripe = config_.hbm_channels->stripe_bytes;
+        const auto groups = hbm_channels_.size();
+        std::array<Address, 40> group_bytes{};
+        const auto offset = address % stripe;
+        auto group = (address / stripe) % groups;
+        const Address first = std::min(bytes, stripe - offset);
+        group_bytes[group] += first;
+        group = (group + 1) % groups;
+        const auto remaining = bytes - first;
+        const auto each = (remaining / (stripe * groups)) * stripe;
+        for (unsigned i = 0; i < groups; ++i) group_bytes[i] += each;
+        for (Address tail = remaining % (stripe * groups); tail; group = (group + 1) % groups) {
+            const auto part = std::min(tail, stripe);
+            group_bytes[group] += part;
+            tail -= part;
+        }
+        auto left = std::make_shared<unsigned>(std::count_if(group_bytes.begin(), group_bytes.end(),
+                                                            [](Address count) { return count != 0; }));
+        const auto arrived = [left, done = std::move(done)] { if (--*left == 0) done(); };
+        const auto order = hbm_arrival_order_++;
+        for (unsigned i = 0; i < groups; ++i) {
+            if (!group_bytes[i]) continue;
+            auto& channel = hbm_channels_[i];
+            channel.queues[static_cast<unsigned>(direction)].push_back(
+                {order, {route, address, group_bytes[i], arrived, background, replica}});
+            start_channel(channel);
+        }
+    }
+
+    void start_channel(HbmChannel& channel) {
+        auto& port = channel.port;
+        const auto limit = port.timing.max_in_flight;
+        if (port.busy || channel.turn_wakeup || (limit && port.in_flight == limit)) return;
+        const auto demand = [](const ChannelTransfer& x) {
+            return !x.transfer.background || !x.transfer.background();
+        };
+        std::optional<unsigned> selected;
+        std::deque<ChannelTransfer>::iterator next;
+        for (unsigned i = 0; i < channel.queues.size(); ++i) {
+            auto& queue = channel.queues[i];
+            if (queue.empty()) continue;
+            auto request = std::find_if(queue.begin(), queue.end(), demand);
+            if (request == queue.end()) request = queue.begin();
+            if (!selected || std::make_pair(!demand(*request), request->order) <
+                             std::make_pair(!demand(*next), next->order)) {
+                selected = i;
+                next = request;
+            }
+        }
+        if (!selected) return;
+        const auto direction = static_cast<Direction>(*selected);
+        if (channel.last_direction && direction != *channel.last_direction) {
+            const auto turn = direction == Direction::write ? config_.hbm_channels->read_to_write
+                                                            : config_.hbm_channels->write_to_read;
+            if (now_ - channel.last_wire_end < turn) {
+                channel.turn_wakeup = true;
+                schedule(add_time(channel.last_wire_end, turn), [this, &channel] {
+                    channel.turn_wakeup = false;
+                    start_channel(channel);
+                });
+                return;
+            }
+        }
+        auto request = std::move(next->transfer);
+        channel.queues[*selected].erase(next);
+        channel.last_direction = direction;
+        channel.last_wire_end = add_time(now_, transfer_time(request.bytes, port.timing.bytes_per_ns));
+        port.queue.push_back(std::move(request));
+        start(port);
+    }
+
     void start(Port& port) {
         const auto limit = port.timing.max_in_flight;
         if (port.busy || port.queue.empty() || (limit && port.in_flight == limit)) return;
@@ -453,12 +601,13 @@ private:
         port.queue.erase(next);
         port.busy = true;
         const auto finish = add_time(now_, transfer_time(request.bytes, port.timing.bytes_per_ns));
-        trace(port.service_start, request.route, request.address, request.bytes, 0, request.replica);
+        trace(port.service_start, request.route, request.address, request.bytes, port.trace_id, request.replica);
         auto wire_complete = [this, &port, route = request.route, address = request.address,
                               bytes = request.bytes, replica = request.replica] {
-            trace(port.service_end, route, address, bytes, 0, replica);
+            trace(port.service_end, route, address, bytes, port.trace_id, replica);
             port.busy = false;
             start(port);
+            if (port.wake) port.wake();
         };
         if (limit) ++port.in_flight;
         auto arrive = [this, &port, limit, done = std::move(request.done)] {
@@ -466,7 +615,10 @@ private:
                 --port.in_flight;
             }
             done();
-            if (limit) start(port);
+            if (limit) {
+                start(port);
+                if (port.wake) port.wake();
+            }
         };
         // 无传播延时时，串行端口释放与接收方就绪在同一事件内按原顺序处理。
         ++counters_.port_transfers;
@@ -486,10 +638,13 @@ private:
     void return_to_gpu(Route route, Address address, Address bytes, Done done,
                        std::optional<ReplicaLocation> replica = {}) {
         counters_.gpu_return += bytes;
-        enqueue(gpu_, route, address, bytes, [this, route, address, bytes, done = std::move(done), replica] {
+        auto ready = [this, route, address, bytes, done = std::move(done), replica] {
             trace("gpu_data_ready", route, address, bytes, 0, replica);
             done(now_, true);
-        }, {}, replica);
+        };
+        if (route != Route::direct && config_.hbm_topology && config_.hbm_topology->effective_read_service)
+            schedule(now_, std::move(ready));
+        else enqueue(gpu_, route, address, bytes, std::move(ready), {}, replica);
     }
 
     Replicas& replicas(Route route) { return route == Route::staged ? hbm_pages_ : lhb_pages_; }
@@ -562,11 +717,15 @@ private:
         const bool staged = part.route == Route::staged;
         (staged ? counters_.hbm_replica_read : counters_.lhb_read) += part.bytes;
         const auto target = location.target_page + (part.address - location.source_page);
-        enqueue(staged ? hbm_ : sram_, part.route, target, part.bytes, [this, part = std::move(part), location] {
+        const auto route = part.route;
+        const auto bytes = part.bytes;
+        const auto ready = [this, part = std::move(part), location] {
             return_to_gpu(part.route, part.address, part.bytes,
                           [done = part.done, location](Time at, bool ok) { done(at, ok, location); }, location);
             release_replica(part.route, part.page());
-        }, {}, location);
+        };
+        if (staged) enqueue_hbm(Direction::read, route, target, bytes, ready, {}, location);
+        else enqueue(sram_, route, target, bytes, ready, {}, location);
     }
 
     void release_replica(Route route, Address page) {
@@ -757,7 +916,10 @@ private:
         return true;
     }
 
-    Port& tx_port() { return config_.tx_in_hbm ? hbm_ : sram_; }
+    void enqueue_tx(Direction direction, Address slot, std::function<void()> done) {
+        if (config_.tx_in_hbm) enqueue_hbm(direction, Route::hbm, slot, page_bytes, std::move(done));
+        else enqueue(sram_, Route::hbm, slot, page_bytes, std::move(done));
+    }
 
     void start_writebacks() {
         while (!waiting_tx_.empty() && tx_used_ < config_.tx_capacity) {
@@ -769,13 +931,13 @@ private:
             counters_.peak_tx_bytes = std::max(counters_.peak_tx_bytes, tx_used_);
             counters_.writeback_hbm_read += page_bytes;
             trace("writeback_hbm_read", Route::hbm, write.source, page_bytes);
-            enqueue(hbm_, Route::hbm, write.source, page_bytes, [this, target, slot = write.tx_slot] {
+            enqueue_hbm(Direction::read, Route::hbm, write.source, page_bytes, [this, target, slot = write.tx_slot] {
                 counters_.tx_write += page_bytes;
                 trace("tx_write", Route::hbm, slot, page_bytes);
-                enqueue(tx_port(), Route::hbm, slot, page_bytes, [this, target, slot] {
+                enqueue_tx(Direction::write, slot, [this, target, slot] {
                     counters_.tx_read += page_bytes;
                     trace("tx_read", Route::hbm, slot, page_bytes);
-                    enqueue(tx_port(), Route::hbm, slot, page_bytes, [this, target] {
+                    enqueue_tx(Direction::read, slot, [this, target] {
                         ready_tx_.push_back(target);
                         submit_queued();
                     });
@@ -886,11 +1048,13 @@ private:
         // staged 先写入中转 SRAM，再读出并填到 HBM 副本。
         counters_.rx_write += page_bytes;
         enqueue(rx_port(), route, page, page_bytes, [this, route, page, background_fill, location] {
-            trace("rx_filled", route, page, page_bytes);
+            trace("rx_filled", route, page, page_bytes, 0, location);
             counters_.rx_read += page_bytes;
             enqueue(rx_port(), route, page, page_bytes, [this, route, page, background_fill, location] {
                 counters_.hbm_replica_write += page_bytes;
-                enqueue(hbm_, route, location.target_page, page_bytes, [this, route, page] { publish(route, page); },
+                trace("hbm_replica_write_submit", route, page, page_bytes, 0, location);
+                enqueue_hbm(Direction::write, route, location.target_page, page_bytes,
+                        [this, route, page] { publish(route, page); },
                         background_fill, location);
             }, background_fill);
         }, background_fill);
@@ -953,7 +1117,15 @@ private:
     std::size_t accepted_writes_ = 0;
     bool device_busy_ = false;
     // 本地 HBM 与副本共用 HBM 端口，LHB 与中转区共用 SRAM 端口。
+    struct DirtyWrite {
+        unsigned pending = 0;
+        std::vector<std::function<void()>> waiters;
+    };
+    std::map<Address, DirtyWrite> dirty_writes_;
     Port hbm_, sram_, gpu_, rx_, hbf_return_;
+    std::uint64_t hbm_arrival_order_ = 0;
+    std::vector<HbmChannel> hbm_channels_;
+    std::optional<HbmTopology> topology_;
     Replicas hbm_pages_, lhb_pages_;
     EvictablePages hbm_evictable_, lhb_evictable_;
     ReplicaSlots hbm_slots_, lhb_slots_, tx_slots_;
@@ -991,6 +1163,8 @@ Prefetch Memory::try_prefetch(Route route, Address page, Done ready) {
 void Memory::write_local(Address address, Address bytes, Done done) {
     impl_->write_local(address, bytes, std::move(done));
 }
+
+void Memory::write_l2_sector(Address address) { impl_->write_l2_sector(address); }
 void Memory::writeback_page(Address hbm_source, Address hbf_target, Done done) {
     impl_->writeback_page(hbm_source, hbf_target, std::move(done));
 }

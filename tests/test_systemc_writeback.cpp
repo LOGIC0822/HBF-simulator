@@ -16,7 +16,9 @@ void check(bool ok, const char* reason) {
 }  // namespace
 
 int sc_main(int argc, char** argv) {
-    check(argc == 2, "Expected one TX medium");
+    const std::string_view controller = argc == 3 ? argv[2] : "";
+    check(argc == 2 || (argc == 3 && (controller == "grouped" || controller == "topology")),
+          "Expected TX medium and optional grouped or topology mode");
     SystemCDevice device;
     Config c{};
     c.hbm = {1024, 190 * fs_per_ns};
@@ -29,6 +31,9 @@ int sc_main(int argc, char** argv) {
     c.hbm_capacity = 3 * page_bytes + (c.tx_in_hbm ? c.tx_capacity : 0);
     c.sram_capacity = c.lhb_capacity + c.rx_capacity + (c.tx_in_hbm ? 0 : c.tx_capacity);
     c.device_credits = 2;
+    if (controller == "grouped") c.hbm_channels = HbmChannelConfig{4, 256, 13 * fs_per_ns, 7 * fs_per_ns};
+    if (controller == "topology")
+        c.hbm_topology = HbmTopologyConfig{2, 256, 4, 4, 4, 2 * fs_per_ns, 13 * fs_per_ns, 7 * fs_per_ns, {}, true};
 
     constexpr Address first_target = 128 * page_bytes;
     constexpr Address second_target = 129 * page_bytes;
@@ -37,7 +42,8 @@ int sc_main(int argc, char** argv) {
     Address hbm_service = 0, sram_service = 0;
     Memory m(c, &device, [&](const TraceEvent& event) {
         const std::string_view name(event.event);
-        if (name == "hbm_bus_end") hbm_service += event.bytes;
+        if (name == "hbm_bus_end" || name == "hbm_group_end" ||
+            name == "hbm_pseudo_read_end" || name == "hbm_pseudo_write_end") hbm_service += event.bytes;
         if (name == "sram_port_end") sram_service += event.bytes;
     });
     m.register_source(0, page_bytes);
@@ -63,6 +69,7 @@ int sc_main(int argc, char** argv) {
     m.run_until([&] { return reads == 1 && writes == 2; });
 
     const auto& count = m.counters();
+    check(!count.hbm_gpu_read_wire_fs, "TX readback traffic was counted as a GPU read");
     check(count.hbf_submitted == 1 && count.hbf_read_bytes == page_bytes &&
           count.hbf_write_submitted == 2 && count.hbf_write_bytes == 2 * page_bytes &&
           count.writeback_hbm_read == 2 * page_bytes && count.tx_write == 2 * page_bytes &&
