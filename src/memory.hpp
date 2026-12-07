@@ -214,6 +214,10 @@ public:
     void prepare_staged(Address page, Done ready);
     // Prepare an aligned contiguous range and notify after its last page is readable.
     void prepare_staged_pages(Address base, Address bytes, Done ready);
+    // Place a contiguous range ahead of demand on the selected delivery path.
+    void prefetch_pages(Route route, Address base, Address bytes, Done ready);
+    // Release completed scratch replicas after the replay's last consumer.
+    void discard_pages(Route route, Address base, Address bytes);
     // 只在有空闲资源时预取，不排入无界等待队列，也不因预取驱逐副本。
     Prefetch try_prefetch(Route route, Address page, Done ready);
     void write_local(Address address, Address bytes, Done done);

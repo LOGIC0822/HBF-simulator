@@ -375,19 +375,48 @@ public:
     }
 
     void prepare_staged_pages(Address base, Address bytes, Done ready) {
-        if (!ready || base % page_bytes || !bytes || bytes % page_bytes)
-            throw std::invalid_argument("Invalid staged page preparation");
-        require_source(Route::staged, base, bytes-page_bytes+1);
+        prepare_pages(Route::staged, base, bytes, std::move(ready), false);
+    }
+
+    void prefetch_pages(Route route, Address base, Address bytes, Done ready) {
+        prepare_pages(route, base, bytes, std::move(ready), true);
+    }
+
+    void prepare_pages(Route route, Address base, Address bytes, Done ready, bool speculative) {
+        if (route == Route::hbm || !ready || base % page_bytes || !bytes || bytes % page_bytes)
+            throw std::invalid_argument("Invalid remote page preparation");
+        require_source(route, base, bytes-page_bytes+1);
         struct Join { Address pending; bool ok; Done ready; };
         const auto join = std::make_shared<Join>(Join{bytes/page_bytes, true, std::move(ready)});
         const auto group = read_group(base, bytes);
         for (Address offset = 0; offset < bytes; offset += page_bytes) {
             const auto page = base + offset;
-            trace("staged_prepare_submit", Route::staged, page, page_bytes);
-            admit_or_wait({Route::staged, page, page_bytes, [join](Time at, bool ok, auto) {
+            if (speculative) ++counters_.prefetch_issued;
+            trace(speculative ? "prefetch_issued" : "staged_prepare_submit", route, page, page_bytes);
+            admit_or_wait({route, page, page_bytes, [join](Time at, bool ok, auto) {
                 join->ok &= ok;
                 if (--join->pending == 0) join->ready(at, join->ok);
-            }, true, false, group});
+            }, true, speculative, group});
+        }
+        pump();
+    }
+
+    void discard_pages(Route route, Address base, Address bytes) {
+        if (route == Route::hbm || base % page_bytes || !bytes || bytes % page_bytes)
+            throw std::invalid_argument("Invalid scratch replica range");
+        require_source(route, base, bytes-page_bytes+1);
+        auto& pool = replicas(route);
+        for (Address offset = 0; offset < bytes; offset += page_bytes) {
+            const auto page = base + offset;
+            const auto it = pool.find(page);
+            if (it == pool.end()) continue;
+            const auto& replica = it->second;
+            if (replica.state != PageState::ready || replica.readers)
+                throw std::logic_error("Scratch replica still in use");
+            evictable(route).erase({replica.last_use, page});
+            slots(route).release(replica.location.target_page);
+            if (replica_evicted_) replica_evicted_(replica.location);
+            pool.erase(it);
         }
         pump();
     }
@@ -1263,6 +1292,12 @@ void Memory::set_hbm_gpu_return_rate(double bytes_per_ns) { impl_->set_hbm_gpu_r
 void Memory::prepare_staged(Address page, Done ready) { impl_->prepare_staged(page, std::move(ready)); }
 void Memory::prepare_staged_pages(Address base, Address bytes, Done ready) {
     impl_->prepare_staged_pages(base, bytes, std::move(ready));
+}
+void Memory::prefetch_pages(Route route, Address base, Address bytes, Done ready) {
+    impl_->prefetch_pages(route, base, bytes, std::move(ready));
+}
+void Memory::discard_pages(Route route, Address base, Address bytes) {
+    impl_->discard_pages(route, base, bytes);
 }
 Prefetch Memory::try_prefetch(Route route, Address page, Done ready) {
     return impl_->try_prefetch(route, page, std::move(ready));

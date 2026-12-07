@@ -37,8 +37,11 @@ case "$mode" in
     --test-writeback) target=test_hbf_writeback_sdk ;;
     --test-read-coalescing) target=test_read_coalescing ;;
     --test-hbm-topology) target=test_hbm_topology ;;
+    --test-hbm-groups) target=test_hbm_channel_groups ;;
+    --scenario) target=hbf_scenario_replay ;;
+    --read-probe) target=hbf_read_probe ;;
     *)
-        printf 'Usage: %s [--probe|--tag-probe|--test-l2|--writeback|--test-writeback|--test-read-coalescing|--test-hbm-topology]\n' "$0" >&2
+        printf 'Usage: %s [--probe|--tag-probe|--test-l2|--writeback|--test-writeback|--test-read-coalescing|--test-hbm-topology|--test-hbm-groups|--scenario|--read-probe]\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -61,6 +64,16 @@ case "$mode" in
         ;;
     --test-hbm-topology)
         sources=("$experiment/tests/test_hbm_topology.cpp" "$src/memory.cpp" "$src/systemc_device.cpp")
+        ;;
+    --test-hbm-groups)
+        sources=("$experiment/tests/test_hbm_channel_groups.cpp" "$src/memory.cpp")
+        device_libs=()
+        ;;
+    --scenario)
+        sources=("$experiment/scenarios/device_replay.cpp" "$src/memory.cpp" "$src/systemc_device.cpp")
+        ;;
+    --read-probe)
+        sources=("$experiment/scenarios/read_probe.cpp" "$src/memory.cpp" "$src/systemc_device.cpp")
         ;;
     *)
         root=$experiment/..
