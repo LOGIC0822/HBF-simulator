@@ -14,6 +14,8 @@
 | `capture_4k.sh`、`score_*.py` | 采集和比较 4K 硬件计数及时间线 |
 | `build/`、`runs/` | 本地编译产物和新回放结果 |
 
+MoE 权重分层、共享前缀、会话恢复和块稀疏 KV 的运行方式见[场景回放说明](scenarios/README.md)。
+
 ## 环境和外部文件
 
 回放在 Linux x86-64 上通过 CPU 运行。需要 Python 3.10 或更高版本、支持 C++17 的编译器、GNU `time`、SystemC 2.3.4 和兼容的 SSN HBF SDK 0.2.0。重新采集 A100 数据另需 CUDA、相应的 Nsight 工具和原实验的 Docker 环境。

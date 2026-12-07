@@ -41,3 +41,14 @@ def partition(data,start,stop,e):
     first[counts==0]=-1
     assert np.all(counts.sum(axis=1)==tokens*k)
     return counts.reshape(steps,layers,e),first.reshape(steps,layers,e)
+
+
+if __name__ == '__main__':
+    from argparse import ArgumentParser
+    parser = ArgumentParser(description='Regenerate the deterministic MoE v2 route archives')
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    args.out.mkdir(parents=True)
+    for profile in PROFILES:
+        for phase, width in (('decode', 768), ('prefill', CONTEXT)):
+            generate(args.out, profile, phase, width)
