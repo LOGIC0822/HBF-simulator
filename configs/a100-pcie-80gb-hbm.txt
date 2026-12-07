@@ -1,0 +1,6 @@
+40 256 64 64 16 0.661376 13.889 6.614
+page-interleave
+column-data-latency 14 2
+column-command-turnaround
+device-data-completion
+data-pin-gbps 3.024

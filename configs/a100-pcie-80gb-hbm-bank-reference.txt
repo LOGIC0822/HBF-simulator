@@ -1,0 +1,5 @@
+40 256 64 64 16 0.661376 13.889 6.614
+column-data-latency 14 4
+device-data-completion
+data-pin-gbps 3.024
+bank-row-timing 32 1024 14 14 34 6 16 4 6 30 1 2

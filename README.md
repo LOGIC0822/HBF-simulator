@@ -43,21 +43,23 @@ SDK、模型权重和完整采集文件留在本地工作区。仓库随附的 `
 
 ```bash
 bash build.sh --probe
-out="runs/coverage-profile-smoke-$(date +%s%N)"
-python3 -B run.py "$out" --length 2048 --modes coverage-profile --last-layer 0
+out="runs/coverage-smoke-$(date +%s%N)"
+python3 -B run.py "$out" --length 2048 --decode-steps 1 --last-layer 0
 ```
 
-结果位于 `$out/2048/coverage-profile/`。先看 `result.json` 里的模拟耗时和 HBM 读写量，逐算子结果在 `model_nodes.csv`，进程用时和内存记录在 `process.time`。
+省略 `--modes` 即使用已验证的 `coverage` 配置，启用参考伪通道 HBM、L2 写回及 slice 返回，以及整扇区填充、QK Norm、RoPE、RMSNorm、KV 索引、SiLU 和输入拷贝的回放修正。各项修正可用对应的 `--no-...` 参数做单项对照。完整 36 层用 `bash build.sh` 构建，并省略 `--last-layer`。
+
+结果位于 `$out/2048/coverage/`。先看 `result.json` 里的模拟耗时和 HBM 读写量，逐算子结果在 `model_nodes.csv`，进程用时和内存记录在 `process.time`。
 
 L2 回放在宿主机上按 128 B 行索引扇区，并通过每个 L2 对象的内存池复用存储。回放仍分别处理各扇区的命中、缺失和填充。构建时编译器能找到 `libtcmalloc_minimal.so.4` 就默认链接 TCMalloc，找不到时使用系统分配器。可显式设置 `TCMALLOC_LIB` 指定库路径，或设为 `TCMALLOC_LIB=` 以复现系统分配器对照。L2 跨行合并、局部写入和逐出的回归测试用 `bash build.sh --test-l2` 和 `build/test_l2_storage` 运行。
 
 ## HBM 通道组对照
 
-传入 `--hbm-groups 4 256 13.889 6.614` 可开启实验队列，依次指定组数、地址条带字节数、读转写和写转读等待（ns）。每组分配等份 HBM 带宽，按实际 HBM 本地或副本地址分流，分拆的一笔上层请求等所有组返回后完成。当前条带取模是对照用映射，方向切换时序也是试验输入。默认命令继续使用原共享端口。
+传入 `--hbm-groups 4 256 13.889 6.614` 可开启实验队列，依次指定组数、地址条带字节数、读转写和写转读等待（ns）。每组分配等份 HBM 带宽，按实际 HBM 本地或副本地址分流，分拆的一笔上层请求等所有组返回后完成。当前条带取模是对照用映射，方向切换时序也是试验输入。默认 `coverage` 采用仓库的 A100 参考伪通道配置。`--shared-hbm` 选用原共享端口。
 
 ### HBM 伪通道实验
 
-`--hbm-topology FILE` 启用两级控制器，与 `--hbm-groups` 二选一。每物理通道有两个独立的伪通道数据口，两者共享列命令发射时隙。每个数据口有有限读写队列，按 32 B burst 仲裁。读可以在 staged 写的 burst 之间插入，配置的读批次限制连续发读的次数。命令与数据开始在这一层合并推进，未引入 bank、行状态或 ACT/PRE 时序。
+`--hbm-topology FILE` 启用两级控制器，与 `--hbm-groups` 二选一。每物理通道有两个独立的伪通道数据口，两者共享列命令发射时隙。每个数据口有有限读写队列，按 32 B burst 仲裁。读可以在 staged 写的 burst 之间插入，配置的读批次限制连续发读的次数。参考配置分开计列命令到首拍的等待与数据总线占用。当前尚未引入 bank 行状态及 ACT/PRE 时序。
 
 配置文件首行依次为物理通道数、条带字节、每伪通道读队列深度、写队列深度、读批次上限，以及列命令间隔、读转写和写转读的纳秒数。可追加按起始地址排序的十进制地址窗，每行依次为 `begin end first_pseudo_channel pseudo_channels`。区间左闭右开且与条带对齐，从窗内起始伪通道轮转。窗外按全体伪通道轮转。伪通道编号从零开始，编号除以二得到物理通道。地址窗口用于可复现的设计假设或已验证的映射。
 
@@ -87,7 +89,7 @@ done
 
 Hybrid worker 收到 `V3_HBF_RECEIVER_TRACE=1` 时输出 `hbf_receiver.csv`。该文件用同一飞秒时钟记录 SDK 接受与完成、可选外层端口的发包和发送结束、RX 接收、HBM 副本写提交及发布，以及每个副本首次向 GPU 供数。SDK 事件保留请求编号，副本事件同时保留 HBF 源页、目标页和代号。`hbf_return` 只用于建模 SDK 完成之后单独存在的搬运链路。厂商 SDK 0.2.0 已报告其 HBF 前端的 `wire_bandwidth_GBs`，同一段 HBF 主机传输在端口配置中只应计一次。HBM 物理接收完成要用目标设计的接收端信号另行核对。
 
-`run.py --l2-write-back` 在 demand 回放中启用 GPU L2 先接受写入，脏扇区逐出后送 HBM。和在途回写重叠的 HBM 读片段等待相应写完成，同批其余片段可以先发。这个模式使用 FFN 权重的 L2 tag 回放，以表达权重流造成的逐出。`model_nodes.csv` 记录脏回写提交、完成的字节以及读片段等待次数。`memory_usage.json` 还记录 GPU 写载荷、请求结束仍驻留于 L2 的脏扇区数、峰值在途回写字节。该模型用 32 B 扇区计回写，写回请求进入 HBM 资源模型，L2 写回队列的物理容量仍待验证。
+demand 回放默认由 GPU L2 先接受写入，脏扇区逐出后送 HBM。`--l2-write-through` 恢复历史写直达。和在途回写重叠的 HBM 读片段等待相应写完成，同批其余片段可以先发。这个模式使用 FFN 权重的 L2 tag 回放，以表达权重流造成的逐出。`model_nodes.csv` 记录脏回写提交、完成的字节以及读片段等待次数。`memory_usage.json` 还记录 GPU 写载荷、请求结束仍驻留于 L2 的脏扇区数、峰值在途回写字节。该模型用 32 B 扇区计回写，写回请求进入 HBM 资源模型，L2 写回队列的物理容量仍待验证。
 
 完整回放 2K 和 4K 请求。
 

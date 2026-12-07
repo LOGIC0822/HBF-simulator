@@ -7,7 +7,6 @@
 #include <deque>
 #include <iterator>
 #include <map>
-#include <queue>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -37,15 +36,73 @@ void require_range(Address address, Address bytes, Address limit) {
     }
 }
 
-struct Event {
-    Time time;
-    std::uint64_t sequence;
-    // 事件出队时移动回调。堆的比较键只包含时刻和顺序号。
-    mutable std::function<void()> action;
+// A monotone radix heap. Rebasing happens only when an event is removed:
+// polling the external device may still insert an earlier event after peek.
+class EventQueue {
+public:
+    using Action = std::function<void()>;
 
-    bool operator>(const Event& other) const {
-        return std::tie(time, sequence) > std::tie(other.time, other.sequence);
+    void push(Time time, Action action) {
+        const auto difference = time ^ last_;
+        if (!difference) {
+            // Reuse the consumed prefix before growing a long-lived FIFO
+            // whose callbacks keep submitting work at the same timestamp.
+            if (ready_.size() == ready_.capacity() && head_ > ready_.size() / 2) {
+                ready_.erase(ready_.begin(), ready_.begin() + head_);
+                head_ = 0;
+            }
+            ready_.push_back(std::move(action));
+            return;
+        }
+        const auto index = 63 - __builtin_clzll(difference);
+        auto& bucket = buckets_[index];
+        bucket.earliest = std::min(bucket.earliest, time);
+        bucket.events.push_back({time, std::move(action)});
+        occupied_ |= std::uint64_t{1} << index;
     }
+
+    Time next_time() const {
+        if (!ready_.empty()) return last_;
+        return occupied_ ? buckets_[first_bucket()].earliest : no_deadline;
+    }
+
+    Action pop() {
+        if (ready_.empty()) {
+            const auto index = first_bucket();
+            auto& bucket = buckets_[index];
+            last_ = bucket.earliest;
+            occupied_ &= ~(std::uint64_t{1} << index);
+            // The new minimum moves all entries into lower, previously empty
+            // buckets. Visiting in insertion order preserves FIFO ties.
+            for (auto& event : bucket.events) push(event.time, std::move(event.action));
+            bucket.events.clear();
+            bucket.earliest = no_deadline;
+        }
+        auto action = std::move(ready_[head_++]);
+        if (head_ == ready_.size()) {
+            ready_.clear();
+            head_ = 0;
+        }
+        return action;
+    }
+
+private:
+    struct Event {
+        Time time;
+        Action action;
+    };
+    struct Bucket {
+        Time earliest = no_deadline;
+        std::vector<Event> events;
+    };
+
+    unsigned first_bucket() const { return __builtin_ctzll(occupied_); }
+
+    std::array<Bucket, 64> buckets_;
+    std::vector<Action> ready_;
+    std::size_t head_ = 0;
+    Time last_ = 0;
+    std::uint64_t occupied_ = 0;
 };
 
 struct Transfer {
@@ -241,7 +298,7 @@ public:
         if (at < now_ || at == no_deadline || !action) {
             throw std::invalid_argument("Invalid Hybrid event");
         }
-        events_.push({at, sequence_++, std::move(action)});
+        events_.push(at, std::move(action));
     }
 
     void run(Time deadline) {
@@ -290,24 +347,31 @@ public:
     void read_ranges(Route route, std::vector<ReadSpan> ranges, ReadDone done, ReadFragment fragment = {}) {
         if (ranges.empty() || (!done && !fragment))
             throw std::invalid_argument("Hybrid read needs ranges and a callback");
+        bool ordered = true;
+        Address previous_address = 0;
         for (const auto& span : ranges) {
             if (route == Route::hbm) require_range(span.address, span.bytes, config_.hbm_local_bytes);
             else require_source(route, span.address, span.bytes);
+            ordered &= previous_address <= span.address;
+            previous_address = span.address;
         }
         ++counters_.read_batches;
         counters_.read_input_spans += ranges.size();
-        if (route == Route::hbm && ranges.size() == 1) {
-            const auto [address, bytes] = ranges.front();
+        const auto read_single_local = [&](ReadSpan range) {
             ++counters_.read_segments;
-            read_hbm(address, bytes, [address, bytes, done = std::move(done), fragment = std::move(fragment)]
+            read_hbm(range.address, range.bytes, [range, done = std::move(done), fragment = std::move(fragment)]
                      (Time at, bool ok) {
-                if (fragment) fragment({address, bytes}, at, ok, {});
+                if (fragment) fragment(range, at, ok, {});
                 if (done) done(at, ok, {});
             });
+        };
+        if (route == Route::hbm && ranges.size() == 1) {
+            read_single_local(ranges.front());
             return;
         }
         // 先核验所有范围。合并不跨 HBF 源对象边界，后续照常按页准入。
-        std::sort(ranges.begin(), ranges.end(), [](auto a, auto b) { return a.address < b.address; });
+        if (!ordered)
+            std::sort(ranges.begin(), ranges.end(), [](auto a, auto b) { return a.address < b.address; });
         std::size_t merged = 0;
         for (const auto range : ranges) {
             if (merged) {
@@ -321,6 +385,10 @@ public:
             ranges[merged++] = range;
         }
         ranges.resize(merged);
+        if (route == Route::hbm && merged == 1) {
+            read_single_local(ranges.front());
+            return;
+        }
         struct Join {
             Address remaining = 0;
             bool ok = true;
@@ -460,8 +528,10 @@ public:
 
 private:
     void read_hbm(Address address, Address bytes, Done done) {
-        if (!dirty_writes_.empty()) {
-            auto write = dirty_writes_.lower_bound(address - address % l2_sector_bytes);
+        const auto sector = address - address % l2_sector_bytes;
+        if (!dirty_writes_.empty() && dirty_writes_.begin()->first < address + bytes &&
+            dirty_writes_.rbegin()->first >= sector) {
+            auto write = dirty_writes_.lower_bound(sector);
             if (write != dirty_writes_.end() && write->first < address + bytes) {
                 ++counters_.hbm_l2_writeback_read_deferrals;
                 write->second.waiters.push_back([this, address, bytes, done = std::move(done)]() mutable {
@@ -477,13 +547,12 @@ private:
     }
 
     bool advance_one(Time deadline) {
-        const auto next = events_.empty() ? no_deadline : events_.top().time;
+        const auto next = events_.next_time();
         // 设备推进受下一外层事件与截止时刻约束。
         if (!accepted_.empty()) collect(std::min(deadline, next));
-        if (events_.empty() || events_.top().time > deadline) return false;
-        const auto time = events_.top().time;
-        auto action = std::move(events_.top().action);
-        events_.pop();
+        const auto time = events_.next_time();
+        if (time == no_deadline || time > deadline) return false;
+        auto action = events_.pop();
         now_ = time;
         action();
         return true;
@@ -642,7 +711,8 @@ private:
             trace("gpu_data_ready", route, address, bytes, 0, replica);
             done(now_, true);
         };
-        if (route != Route::direct && config_.hbm_topology && config_.hbm_topology->effective_read_service)
+        if (route != Route::direct && (!config_.separate_hbm_gpu_return ||
+            (config_.hbm_topology && config_.hbm_topology->effective_read_service)))
             schedule(now_, std::move(ready));
         else enqueue(gpu_, route, address, bytes, std::move(ready), {}, replica);
     }
@@ -1107,7 +1177,6 @@ private:
     bool wakeup_pending_ = false;
     Counters counters_;
     Time now_ = 0;
-    std::uint64_t sequence_ = 0;
     std::uint64_t use_sequence_ = 0;
     std::uint64_t next_request_id_ = 1;
     std::uint64_t next_replica_generation_ = 1;
@@ -1136,7 +1205,7 @@ private:
     std::map<Address, Writeback> writebacks_;
     std::deque<Address> waiting_tx_, ready_tx_;
     PendingPages staged_pending_, direct_pending_;
-    std::priority_queue<Event, std::vector<Event>, std::greater<Event>> events_;
+    EventQueue events_;
 };
 
 Memory::Memory(Config config, ReadDevice* device, Observer observer)

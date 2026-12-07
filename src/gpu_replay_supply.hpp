@@ -94,6 +94,8 @@ public:
 
     void select_launch(unsigned index) { local_base = b_bytes + (a_bytes + c_bytes) * index; }
 
+    void select_activation(std::optional<Address> base) { activation_base = base; }
+
     void select_weight(Address base, Route route) {
         weight_base = base;
         selected_route = route;
@@ -105,7 +107,7 @@ public:
 
     Address address_of(const gpu_replay::Access& access) const {
         using gpu_replay::Tensor;
-        if (access.tensor == Tensor::a) return local_base + access.offset;
+        if (access.tensor == Tensor::a) return activation_base.value_or(local_base) + access.offset;
         if (access.tensor == Tensor::c) return local_base + a_bytes + access.offset;
         return weight_base + access.offset;
     }
@@ -226,6 +228,7 @@ private:
     Address b_bytes;
     Address c_bytes;
     Address local_base = b_bytes;
+    std::optional<Address> activation_base;
     Address weight_base = 0;
     Route selected_route = weight_route;
     Observer trace;

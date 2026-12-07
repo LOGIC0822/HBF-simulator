@@ -57,6 +57,21 @@ struct HbmAddressWindow {
     unsigned first_pseudo_channel, pseudo_channels;
 };
 
+struct HbmColumnTiming {
+    Time read_to_data, write_to_data;
+};
+
+struct HbmRefreshWindow {
+    Time interval, unavailable;
+};
+
+struct HbmBankTiming {
+    unsigned banks;
+    Address row_bytes;
+    Time rcd, rp, ras, rtp, wr;
+    Time rrd_short, rrd_long, faw, ccd_short, ccd_long;
+};
+
 struct HbmTopologyConfig {
     unsigned channels;
     Address stripe_bytes;
@@ -68,6 +83,16 @@ struct HbmTopologyConfig {
     bool credit_until_completion = false;
     bool effective_read_service = false;
     bool write_data_completion = false;
+    std::optional<HbmColumnTiming> column_timing{};
+    bool device_data_completion = false;
+    // Aggregate data-bus line rate, independent of the legacy effective service rate.
+    std::optional<double> data_bus_gbps{};
+    std::optional<double> data_pin_gbps{};
+    std::optional<HbmBankTiming> bank_timing{};
+    bool bank_row_lookahead = false;
+    bool bank_group_interleave = false;
+    bool column_command_turnaround = false;
+    std::optional<HbmRefreshWindow> refresh_window{};
 };
 
 struct Config {
@@ -94,9 +119,12 @@ struct Config {
     bool tx_in_hbm = false;
     std::optional<HbmChannelConfig> hbm_channels{};
     std::optional<HbmTopologyConfig> hbm_topology{};
+    bool separate_hbm_gpu_return = true;
 };
 
 struct Counters {
+    std::uint64_t hbm_bank_activations = 0, hbm_bank_precharges = 0, hbm_bank_row_hits = 0;
+    std::uint64_t hbm_bank_early_activations = 0, hbm_bank_early_precharges = 0;
     std::uint64_t hbf_submitted = 0;
     std::uint64_t hbf_read_bytes = 0;
     std::uint64_t hbm_local_read = 0;

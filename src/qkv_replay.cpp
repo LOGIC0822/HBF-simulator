@@ -112,6 +112,30 @@ GpuL2Geometry a100_l2_geometry() {
     return geometry;
 }
 
+GpuL2SliceTiming l2_slices(GpuL2Geometry* geometry, bool standard_geometry = true) {
+    GpuL2SliceTiming timing;
+    if (const char* mapping = std::getenv("V3_L2_SLICE_MAPPING")) {
+        const std::string_view mode(mapping);
+        require(mode == "off" || (mode == "xor" && geometry), "Expected V3_L2_SLICE_MAPPING=off or xor with explicit L2");
+        if (geometry) geometry->a100_slices = mode == "xor";
+    } else if (standard_geometry && geometry && !geometry->address_map &&
+               !geometry->accelsim_a100 && !geometry->page_placement_seed) {
+        geometry->a100_slices = true;
+        timing.independent_return = true;
+    }
+    if (const char* window = std::getenv("V3_L2_SLICE_MERGE_NS")) {
+        std::size_t consumed = 0;
+        timing.cross_slice_merge_ns = std::stod(window, &consumed);
+        require(consumed == std::string_view(window).size(), "Invalid slice merge window in ns");
+    }
+    if (const char* queues = std::getenv("V3_L2_SLICE_RETURN")) {
+        const std::string_view mode(queues);
+        require(mode == "0" || mode == "1", "Expected V3_L2_SLICE_RETURN=0 or 1");
+        timing.independent_return = mode == "1";
+    }
+    return timing;
+}
+
 std::string_view replication_name(GpuL2Replication replication) {
     switch (replication) {
         case GpuL2Replication::both: return "both";
@@ -124,9 +148,10 @@ std::string_view replication_name(GpuL2Replication replication) {
 
 class Replay {
 public:
-    Replay(Layout layout, Hardware hardware, GpuReplaySupply& supply, Cache& cache, std::ostream* trace)
+    Replay(Layout layout, Hardware hardware, GpuReplaySupply& supply, Cache& cache, std::ostream* trace,
+           bool panel_trace = false, unsigned prologue_ldmatrix = 0)
         : layout(layout), hw(hardware), supply(supply), cache(cache), trace(trace), tiles(layout.gx*layout.gy),
-          ctas(tiles*layout.gz) {
+          ctas(tiles*layout.gz), panel_trace(panel_trace), prologue_ldmatrix(prologue_ldmatrix) {
         for (unsigned id = 0; id < ctas.size(); ++id) {
             auto& cta = ctas[id];
             cta.first_panel = id/tiles*layout.partition();
@@ -169,7 +194,7 @@ private:
     }
 
     void record(const char* event, unsigned id, unsigned panel, Access access = {}) {
-        if (!trace || (id != 0 && id + 1 != ctas.size())) return;
+        if (!trace || (!panel_trace && id != 0 && id + 1 != ctas.size())) return;
         *trace << std::setprecision(13) << supply.now() << ',' << event << ',' << id << ',' << panel << ',';
         if (access.rows) *trace << "ABC"[static_cast<unsigned>(access.tensor)];
         *trace << ',' << access.offset << ',' << access.rows << ',' << access.bytes_per_row << ',' << access.stride << '\n';
@@ -177,6 +202,7 @@ private:
 
     void launch(unsigned id, unsigned slot) {
         ctas[id].slot = slot;
+        if (panel_trace) record("cta_launch", id, ctas[id].first_panel);
         ++launched;
         for (unsigned k = 0; k < std::min<std::size_t>(ctas[id].panels.size(), layout.slots-1); ++k)
             issue(id, k);
@@ -187,11 +213,12 @@ private:
         ++cta.issued;
         const auto tile = layout.tile_id(id%tiles);
         const auto global_panel = panel+cta.first_panel;
+        if (panel_trace) record("panel_issue", id, global_panel);
         for (const auto tensor : {Tensor::a, Tensor::b}) {
             layout.visit(tensor, tile % layout.gx, tile / layout.gx, global_panel, [&](Access access) {
                 ++cta.panels[panel].pending;
                 access.id = next_access++;
-                record("cta_read_issue", id, global_panel, access);
+                if (!panel_trace) record("cta_read_issue", id, global_panel, access);
                 read(access, cta.slot, [this, id, panel, global_panel](double) {
                     if (--ctas[id].panels[panel].pending == 0) {
                         record("panel_ready", id, global_panel);
@@ -211,10 +238,11 @@ private:
         // A consumed slot and the prefetched groups share the captured pipeline depth.
         if (cta.issued < cta.panels.size() && cta.issued < k + layout.slots) issue(id, cta.issued);
         const auto warps = hw.threads / 32;
+        const auto ldmatrix = hw.ldmatrix + (k == 0 ? prologue_ldmatrix : 0);
         const double work = 2.0 * layout.tm * layout.tn * layout.tk;
-        const double issue_cycles = (hw.hmmas + hw.ldmatrix) * warps / hw.warp_issue;
+        const double issue_cycles = (hw.hmmas + ldmatrix) * warps / hw.warp_issue;
         const double operands = (layout.tm + layout.tn) * layout.tk * element_bytes;
-        const double smem_cycles = (operands + hw.ldmatrix * warps * 512.0) / hw.shared_rate;
+        const double smem_cycles = (operands + ldmatrix * warps * 512.0) / hw.shared_rate;
         const double cycles = hw.threads / hw.barrier_rate +
                               std::max({work / hw.tensor_rate, issue_cycles, smem_cycles});
         supply.schedule(supply.now() + cycles * 1000 / hw.sm_mhz, [this, id, k](double) {
@@ -262,6 +290,8 @@ private:
     std::ostream* trace;
     unsigned tiles;
     std::vector<Cta> ctas;
+    bool panel_trace;
+    unsigned prologue_ldmatrix;
     Address next_access = 1;
     unsigned launched = 0, retired = 0;
 };
@@ -330,6 +360,8 @@ constexpr unsigned prefill_attention_tile = 128;
 constexpr Address ffn_vector_bytes = 12288 * element_bytes;
 constexpr Address vocabulary = 151936;
 constexpr Address attention_partial_per_split = 32 * (128 + 1) * 4;
+// CUB's packed int64 ScanTileState writes one descriptor and one warp of padding.
+constexpr Address scalar_scan_status_bytes = (1 + 32) * 2 * sizeof(std::int64_t);
 
 struct ImmutableObject {
     GpuAccess access;
@@ -346,8 +378,15 @@ Address page_aligned(Address bytes) {
 struct ForwardBuffers {
     Address hidden, residual, normalized, attention, projection, gate, activated, partial, raw_logits, logits, indices,
             positions, kv_indices, metadata, end;
+    const bool norm_in_place;
+    std::array<Address, 5> input_staging{};
+    std::array<Address, 2> input_scalars{};
+    Address scan_status = 0;
+    Address split_length = 0, split_count = 0, uneven_batch = 0;
 
-    ForwardBuffers(Address base, Address max_tokens, Address auxiliary, unsigned attention_splits) {
+    ForwardBuffers(Address base, Address max_tokens, Address auxiliary, unsigned attention_splits, bool in_place,
+                   bool replay_input_copy, bool scalar_scan)
+        : norm_in_place(in_place) {
         const auto reserve = [&](Address bytes) {
             const auto start = base;
             base += page_aligned(bytes);
@@ -367,8 +406,23 @@ struct ForwardBuffers {
         positions = reserve(max_tokens*8);
         kv_indices = reserve(max_tokens*8);
         metadata = reserve(std::max<Address>(auxiliary, page_bytes));
+        if (replay_input_copy) {
+            for (unsigned i = 0; i < input_staging.size(); ++i)
+                input_staging[i] = reserve(sizeof(std::int64_t) * (i < 3 ? max_tokens : 1));
+            for (auto& scalar : input_scalars) scalar = reserve(sizeof(std::int64_t));
+        }
+        if (scalar_scan) {
+            scan_status = reserve(scalar_scan_status_bytes);
+            split_length = replay_input_copy ? input_scalars[1] : reserve(sizeof(std::int64_t));
+            split_count = reserve(sizeof(std::int32_t));
+            uneven_batch = reserve(sizeof(std::int32_t));
+        }
         end = base;
     }
+
+    Address gate_input() const { return norm_in_place ? projection : normalized; }
+    Address down_output() const { return norm_in_place ? residual : hidden; }
+    Address final_normalized() const { return norm_in_place ? down_output() : normalized; }
 };
 
 const ImmutableObject& find_object(const Objects& objects, int layer, const std::string& role) {
@@ -886,6 +940,7 @@ public:
             stats.new_hbm_sectors += item.new_hbm_sectors;
             stats.bypass_bytes += item.bypass_bytes;
             stats.remote_hit_sectors += item.remote_hit_sectors;
+            stats.hbm_refill_extra_bytes += item.hbm_refill_extra_bytes;
         }
         return result;
     }
@@ -1198,8 +1253,10 @@ int layer(char** argv) {
     std::unique_ptr<SystemCDevice> device;
     if (route != Route::hbm) device = std::make_unique<SystemCDevice>();
     GpuReplaySupply supply(config, device.get(), route, p.a_bytes(), p.b_bytes(), {}, p.c_bytes());
+    auto geometry = a100_l2_geometry();
+    const auto slice_timing = l2_slices(&geometry);
     Cache cache(a100_l2_bytes, hp.l2_lookup, hp.l2_rate, supply, false, false, false,
-                a100_l2_geometry(), a100_l2_peer_hit_cycles * 1000 / hp.sm_mhz);
+                geometry, a100_l2_peer_hit_cycles * 1000 / hp.sm_mhz, false, false, slice_timing);
     LayerKv kv(supply, cache, slots, base, static_cast<unsigned>(slots.size()), p.m);
     unsigned expected_past = 0;
     std::cout << "phase,step," << node_header << '\n' << std::setprecision(13);
@@ -1284,6 +1341,97 @@ void run_tensor_groups(GpuReplaySupply& supply, Cache& cache, const std::vector<
         [&](unsigned g, unsigned& pending) {
             for (auto range : write) group_write(supply, cache, group_slice(range, g, groups), pending);
         }, stream ? stream_read_depth : 1);
+}
+
+void run_qknorm_iterations(GpuReplaySupply& supply, Cache& cache, const Layout& shape, GpuAccess weights,
+                           unsigned groups, unsigned heads_per_iteration, double delay, GpuCacheStats& stats) {
+    constexpr unsigned heads = query_heads + kv_heads;
+    const auto total = shape.m * heads;
+    require(groups == ceil_div(total, heads_per_iteration), "Invalid QK Norm grid-stride coverage");
+    const auto qk = qkv_columns(supply, shape, 0, heads * head_bytes);
+    const auto boundary = [&](unsigned g) {
+        return std::min<Address>(total, Address(g) * heads_per_iteration);
+    };
+    const auto each_range = [&](unsigned g, auto use) {
+        auto first = boundary(g);
+        const auto last = boundary(g + 1);
+        // A round can start halfway through a token. Full Q/K rows keep the V gap.
+        if (const auto head = first % heads) {
+            const auto count = std::min(last - first, heads - head);
+            use(local_view(qk.address + first / heads * qk.stride + head * head_bytes, count * head_bytes));
+            first += count;
+        }
+        const auto full_rows = (last - first) / heads;
+        if (full_rows) {
+            use(GpuAccess{Route::hbm, qk.address + first / heads * qk.stride, qk.span_bytes,
+                          static_cast<unsigned>(full_rows), qk.stride});
+            first += full_rows * heads;
+        }
+        if (first < last) use(local_view(qk.address + first / heads * qk.stride, (last - first) * head_bytes));
+    };
+    const auto ticks = GpuReplaySupply::ticks(delay);
+    run_groups(supply, groups, [&](unsigned g) {
+        return group_boundary(ticks, boundary(g + 1), total) - group_boundary(ticks, boundary(g), total);
+    }, [&](unsigned g, unsigned& pending) {
+        const auto first = boundary(g), last = boundary(g + 1);
+        const bool multiple_rows = first / heads != (last - 1) / heads;
+        const bool q = multiple_rows || first % heads < query_heads;
+        const bool k = multiple_rows || (last - 1) % heads >= query_heads;
+        auto scales = weights;
+        scales.address += q ? 0 : head_bytes;
+        scales.span_bytes = (q + k) * head_bytes;
+        group_read(cache, scales, true, stats, pending);
+        each_range(g, [&](GpuAccess range) { group_read(cache, range, false, stats, pending); });
+    }, [&](unsigned g, unsigned& pending) {
+        each_range(g, [&](GpuAccess range) { group_write(supply, cache, range, pending); });
+    });
+}
+
+void run_activation_tiles(GpuReplaySupply& supply, Cache& cache, const ForwardBuffers& b, unsigned tokens,
+                          unsigned groups, Address wave_bytes, double delay, GpuCacheStats& stats) {
+    const Address bytes = Address(tokens) * ffn_vector_bytes;
+    require(groups == ceil_div(bytes, wave_bytes), "SiLU tile coverage disagrees with the captured launch");
+    const auto boundary = [&](unsigned g) { return std::min(bytes, g * wave_bytes); };
+    const auto ticks = GpuReplaySupply::ticks(delay);
+    run_groups(supply, groups, [&](unsigned g) {
+        return group_boundary(ticks, boundary(g+1)/element_bytes, bytes/element_bytes) -
+               group_boundary(ticks, boundary(g)/element_bytes, bytes/element_bytes);
+    }, [&](unsigned g, unsigned& pending) {
+        auto first = boundary(g);
+        const auto last = boundary(g+1);
+        while (first < last) {
+            const auto offset = first % ffn_vector_bytes;
+            const auto length = std::min(last-first, ffn_vector_bytes-offset);
+            const auto gate = b.gate + 2 * (first-offset) + offset;
+            group_read(cache, local_view(gate, length), false, stats, pending);
+            group_read(cache, local_view(gate + ffn_vector_bytes, length), false, stats, pending);
+            first += length;
+        }
+    }, [&](unsigned g, unsigned& pending) {
+        group_write(supply, cache, local_view(b.activated + boundary(g), boundary(g+1)-boundary(g)), pending);
+    });
+}
+
+void run_input_copy(GpuReplaySupply& supply, Cache& cache, const ForwardBuffers& b, unsigned tokens,
+                    double delay, GpuCacheStats& stats) {
+    constexpr Address scalar_bytes = sizeof(std::int64_t);
+    constexpr Address block_bytes = 256 * scalar_bytes;
+    const std::array destinations{b.indices, b.positions, b.kv_indices, b.input_scalars[0], b.input_scalars[1]};
+    unsigned reading = 0, writing = 0;
+    supply.advance_by(GpuReplaySupply::ticks(delay));
+    for (unsigned i = 0; i < destinations.size(); ++i) {
+        const Address size = scalar_bytes * (i < 3 ? tokens : 1);
+        for (Address offset = 0; offset < size; offset += block_bytes) {
+            const auto bytes = std::min(block_bytes, size-offset);
+            const auto destination = local_view(destinations[i]+offset, bytes);
+            ++reading;
+            cache.read(local_view(b.input_staging[i]+offset, bytes), false, stats, [&, destination](double) {
+                group_write(supply, cache, destination, writing);
+                --reading;
+            });
+        }
+    }
+    supply.run_until([&] { return !reading && !writing; });
 }
 
 void run_bound_gemm(GpuReplaySupply& supply, Cache& cache, GpuAccess input, GpuAccess weight, GpuAccess output,
@@ -1469,7 +1617,7 @@ unsigned run_single_wave_gemm(GpuReplaySupply& supply, Cache& cache, GpuAccess i
 unsigned run_gemm_tiles(GpuReplaySupply& supply, Cache& cache, GpuAccess input, GpuAccess weight,
                         GpuAccess output, unsigned m, unsigned n, unsigned k, unsigned splits,
                         GemmGeometry tile, double delay, GpuCacheStats& stats, bool track_partitions,
-                        bool cold_weight_waves) {
+                        bool cold_weight_waves, bool overlap_split_epilogue) {
     require(tile.tm && tile.tm <= 1024 && tile.tn && tile.tn <= 1024 && tile.tk && tile.tk <= k &&
             tile.ctas && tile.ctas <= 1024 && tile.k_panels && tile.k_panels <= 64 &&
             tile.gx == ceil_div(n, tile.tn) && tile.gy == ceil_div(m, tile.tm) && tile.m_group <= 1024,
@@ -1572,12 +1720,22 @@ unsigned run_gemm_tiles(GpuReplaySupply& supply, Cache& cache, GpuAccess input, 
                 const auto col = order[i]%tile.gx*tile.tn;
                 const auto width = std::min(n-col, (end-i)*tile.tn);
                 const auto tile_output = matrix_region(output, row, std::min(m-row, tile.tm), col, width, n);
-                if (panel.split) {
-                    unsigned accumulator = 0;
-                    group_read(cache, tile_output, false, stats, accumulator);
-                    supply.run_until([&] { return accumulator == 0; });
+                if (panel.split && overlap_split_epilogue) {
+                    // This stripe has its own output accumulator. Once the previous
+                    // split is visible, unrelated stripes can read it independently.
+                    ++pending;
+                    cache.read(tile_output, false, stats, [&, tile_output](double) {
+                        group_write(supply, cache, tile_output, pending);
+                        --pending;
+                    });
+                } else {
+                    if (panel.split) {
+                        unsigned accumulator = 0;
+                        group_read(cache, tile_output, false, stats, accumulator);
+                        supply.run_until([&] { return accumulator == 0; });
+                    }
+                    group_write(supply, cache, tile_output, pending);
                 }
-                group_write(supply, cache, tile_output, pending);
                 i = end;
             }
     };
@@ -1646,7 +1804,7 @@ void run_bound_node(GpuReplaySupply& supply, Cache& cache, const Objects& object
                     const std::string& role, int layer, const Layout& shape, unsigned past, bool decode,
                     unsigned groups, double delay, Address read, Address write, Address accum,
                     const std::vector<unsigned>& tokens, GpuCacheStats& stats, bool decode_stream,
-                    bool activation_stream, ChainReplay replay) {
+                    bool activation_stream, ChainReplay replay, bool rope_fp32_table, bool elementwise_operands) {
     const bool chain = replay != ChainReplay::legacy;
     const auto hidden = shape.m*q_vector_bytes;
     const auto a = supply.address_of({0, Tensor::a, 0, 0, 0, 0});
@@ -1657,35 +1815,50 @@ void run_bound_node(GpuReplaySupply& supply, Cache& cache, const Objects& object
     if (role == "embedding") {
         auto table = weight(-1, role);
         groups = std::min(groups, shape.m);
+        std::vector<unsigned> index_reads(elementwise_operands ? groups : 0);
+        const auto read_rows = [&](unsigned g, unsigned& pending) {
+            const auto first = group_boundary(shape.m, g, groups);
+            const auto last = group_boundary(shape.m, g+1, groups);
+            auto row = table;
+            row.span_bytes = q_vector_bytes;
+            for (auto token = first; token < last; ++token) {
+                row.address = table.address + tokens.at(token)*q_vector_bytes;
+                group_read(cache, row, true, stats, pending);
+            }
+        };
         run_groups(supply, groups, divided_compute(delay, groups),
             [&](unsigned g, unsigned& pending) {
-                group_read(cache, group_slice(local_view(b.indices, shape.m*8), g, groups), false, stats, pending);
-                if (replay == ChainReplay::geometry) supply.run_until([&] { return pending == 0; });
-                const auto first = group_boundary(shape.m, g, groups);
-                const auto last = group_boundary(shape.m, g+1, groups);
-                auto row = table;
-                row.span_bytes = q_vector_bytes;
-                for (auto token = first; token < last; ++token) {
-                    row.address = table.address + tokens.at(token)*q_vector_bytes;
-                    group_read(cache, row, true, stats, pending);
+                const auto indices = group_slice(local_view(b.indices, shape.m*8), g, groups);
+                if (elementwise_operands) {
+                    ++pending;
+                    group_read(cache, indices, false, stats, index_reads[g], 1, [&, g](double) {
+                        read_rows(g, pending);
+                        --pending;
+                    });
+                    return;
                 }
+                group_read(cache, indices, false, stats, pending);
+                if (replay == ChainReplay::geometry) supply.run_until([&] { return pending == 0; });
+                read_rows(g, pending);
             }, [&](unsigned g, unsigned& pending) {
                 group_write(supply, cache, group_slice(h(b.hidden), g, groups), pending);
             }, chain ? stream_read_depth : 1);
         return;
     }
     if (role == "norm1") {
-        inputs = {h(b.hidden)};
+        inputs = {h(layer == 0 ? b.hidden : b.down_output())};
         outputs = {h(a)};
         if (layer != 0) {
-            inputs.push_back(h(b.residual));
-            outputs.push_back(h(b.residual));
+            const auto residual = h(b.norm_in_place ? b.hidden : b.residual);
+            inputs.push_back(residual);
+            outputs.push_back(residual);
         }
         shared_weight = weight(layer, role);
     } else if (role == "norm2" || role == "final_norm") {
-        inputs = {h(role == "norm2" ? b.projection : b.hidden), h(role == "norm2" && layer == 0 ? b.hidden : b.residual)};
-        outputs = {h(b.normalized)};
-        outputs.push_back(h(b.residual));
+        const auto residual = h(b.norm_in_place ? b.hidden : b.residual);
+        const bool post_attention = role == "norm2";
+        inputs = {h(post_attention ? b.projection : b.down_output()), post_attention && layer == 0 ? h(b.hidden) : residual};
+        outputs = {h(post_attention ? b.gate_input() : b.final_normalized()), residual};
         shared_weight = weight(layer, role);
     } else if (role == "qknorm" || role == "rope") {
         inputs = {qkv_columns(supply, shape, 0, q_vector_bytes),
@@ -1696,17 +1869,19 @@ void run_bound_node(GpuReplaySupply& supply, Cache& cache, const Objects& object
             shared_weight = weight(layer, role);
         } else {
             auto table = weight(-1, "rope");
-            table.address += past*128*element_bytes;
-            table.span_bytes = shape.m*128*element_bytes;
+            const Address row_bytes = 128 * (rope_fp32_table ? sizeof(float) : element_bytes);
+            require((past + shape.m) * row_bytes <= table.span_bytes, "RoPE positions exceed the rotary table");
+            table.address += past * row_bytes;
+            table.span_bytes = shape.m * row_bytes;
             inputs.push_back(table);
             inputs.push_back(local_view(b.positions, shape.m*8));
         }
     } else if (role == "oproj" || role == "gate_up" || role == "down" || role == "logits") {
-        const auto input = role == "oproj" ? h(b.attention) : role == "gate_up" ? h(b.normalized) :
+        const auto input = role == "oproj" ? h(b.attention) : role == "gate_up" ? h(b.gate_input()) :
             role == "down" ? local_view(b.activated, shape.m*ffn_vector_bytes) :
-            local_view(decode ? b.normalized : b.attention, q_vector_bytes);
+            local_view(decode ? b.final_normalized() : b.attention, q_vector_bytes);
         const auto output_base = role == "oproj" ? b.projection : role == "gate_up" ? b.gate :
-                                 role == "down" ? b.hidden : b.raw_logits;
+                                 role == "down" ? b.down_output() : b.raw_logits;
         const auto output_bytes = role == "oproj" || role == "down" ? hidden :
                                   role == "gate_up" ? shape.m*2*ffn_vector_bytes : vocabulary*element_bytes;
         require(output_bytes && accum % output_bytes == 0, "Invalid serial Split-K accumulator size");
@@ -1723,16 +1898,17 @@ void run_bound_node(GpuReplaySupply& supply, Cache& cache, const Objects& object
         inputs = {local_view(b.partial, read)};
         outputs = {h(b.attention)};
     } else if (role == "logit_gather") {
-        inputs = {local_view(b.normalized + (shape.m-1)*q_vector_bytes, q_vector_bytes),
+        inputs = {local_view(b.final_normalized() + (shape.m-1)*q_vector_bytes, q_vector_bytes),
                   local_view(b.metadata + 32, 8)};
         outputs = {local_view(b.attention, q_vector_bytes)};
     } else if (role == "logit_meta") {
         inputs = {{Route::hbm, b.metadata, read, 1, 0, CachePolicy::bypass}};
         outputs = {local_view(b.metadata + 8, write)};
     } else if (role == "logit_scan_init") {
-        outputs = {local_view(b.metadata + 16, write)};
+        outputs = {local_view(b.scan_status ? b.scan_status : b.metadata + 16, write)};
     } else if (role == "logit_scan") {
-        inputs = {local_view(b.metadata + 8, read), local_view(b.metadata + 16, 8)};
+        inputs = {local_view(b.metadata + 8, read)};
+        if (!b.scan_status) inputs.push_back(local_view(b.metadata + 16, 8));
         outputs = {local_view(b.metadata + 24, write)};
     } else if (role == "logit_select_index") {
         inputs = {local_view(b.metadata + 24, read)};
@@ -1742,7 +1918,7 @@ void run_bound_node(GpuReplaySupply& supply, Cache& cache, const Objects& object
         outputs = {local_view(b.logits, write)};
     } else if (role.rfind("splitk_reduce:", 0) == 0) {
         const auto gemm = role.substr(14);
-        const auto output_base = gemm == "oproj" ? b.projection : gemm == "gate_up" ? b.gate : b.hidden;
+        const auto output_base = gemm == "oproj" ? b.projection : gemm == "gate_up" ? b.gate : b.down_output();
         inputs = {local_view(b.metadata, read)};
         outputs = {local_view(output_base, write)};
     } else {
@@ -1758,7 +1934,8 @@ void run_bound_node(GpuReplaySupply& supply, Cache& cache, const Objects& object
         role == "qknorm" || role == "rope" || role == "logit_cast" || role == "logit_softcap" ||
         role == "decode_attention_reduce" || role.rfind("splitk_reduce:", 0) == 0));
     if (stream) groups = std::max(groups, static_cast<unsigned>((read + stream_window-1)/stream_window));
-    const bool dependent_index = replay == ChainReplay::geometry && (role == "rope" || role == "logit_gather");
+    const bool dependent_index = (replay == ChainReplay::geometry && role == "rope") ||
+        ((replay == ChainReplay::geometry || elementwise_operands) && role == "logit_gather");
     run_tensor_groups(supply, cache, inputs, outputs, shared_weight, groups, delay, stats, stream, dependent_index);
 }
 
@@ -1779,9 +1956,19 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     const bool service = mode == "model-hybrid-service" || compact_local_l2 || demand;
     const auto chain_replay = service ? chain_replay_mode() : ChainReplay::legacy;
     const auto chain_roles = chain_replay == ChainReplay::legacy ? std::set<std::string>{} : chain_replay_roles();
-    const bool l2_write_back = std::getenv("V3_GPU_L2_WRITE_BACK");
-    require(!l2_write_back || demand, "GPU L2 writeback requires demand replay");
-    const bool cold_weight_waves = service && !l2_write_back && std::getenv("V3_CHAIN_WAVE_WEIGHTS");
+    const bool write_through = std::getenv("V3_GPU_L2_WRITE_THROUGH");
+    const bool force_write_back = std::getenv("V3_GPU_L2_WRITE_BACK");
+    require(!force_write_back || (demand && !write_through), "GPU L2 writeback requires demand replay and no write-through override");
+    const bool l2_write_back = demand && !write_through;
+    const bool hbm_sector_fill = std::getenv("V3_HBM_SECTOR_FILL");
+    const bool qk_grid_stride = std::getenv("V3_QK_GRID_STRIDE");
+    const bool rope_fp32_table = std::getenv("V3_ROPE_FP32_TABLE");
+    const bool elementwise_operands = std::getenv("V3_ELEMENTWISE_OPERANDS");
+    const bool kv_index_replay = std::getenv("V3_KV_INDEX_REPLAY");
+    const bool input_copy_replay = std::getenv("V3_INPUT_COPY_REPLAY");
+    const bool scalar_scan = std::getenv("V3_SCALAR_SCAN");
+    const bool cold_weight_waves = service && !l2_write_back && !std::getenv("V3_FFN_WEIGHT_TAGS") &&
+                                   std::getenv("V3_CHAIN_WAVE_WEIGHTS");
     const bool prefill_qkv_all = service && std::getenv("V3_PREFILL_QKV_ALL");
     bool prefetch_enabled = mode == "model-hybrid-read-prefetch";
     const bool dispatch = service || prefetch_enabled || mode == "model-hybrid-read-dispatch";
@@ -1810,6 +1997,8 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     const auto kv_end = scratch_end + layers*layer_bytes;
     const auto local_weights_end = kv_end + local_weights;
     auto config = memory_config(hardware, local_weights_end, replicas, credits);
+    config.separate_hbm_gpu_return = !demand || std::getenv("V3_LEGACY_HBM_GPU_RETURN") ||
+                                      std::getenv("V3_DECODE_HBM_RETURN_PROFILE");
     if (const char* channels = std::getenv("V3_HBM_CHANNEL_GROUPS")) {
         std::istringstream input(channels);
         HbmChannelConfig groups{};
@@ -1843,7 +2032,45 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                     controller.effective_read_service = true;
                 else if (option == "write-data-completion" && !controller.write_data_completion)
                     controller.write_data_completion = true;
-                else require(false, "Unknown or repeated HBM topology option");
+                else if (option == "device-data-completion" && !controller.device_data_completion)
+                    controller.device_data_completion = true;
+                else if (option == "bank-row-lookahead" && !controller.bank_row_lookahead)
+                    controller.bank_row_lookahead = true;
+                else if (option == "bank-group-interleave" && !controller.bank_group_interleave)
+                    controller.bank_group_interleave = true;
+                else if (option == "column-command-turnaround" && !controller.column_command_turnaround)
+                    controller.column_command_turnaround = true;
+                else if (option == "data-bus-gbps" && !controller.data_bus_gbps) {
+                    double rate;
+                    require(bool(input >> rate) && std::isfinite(rate) && rate > 0,
+                            "Expected positive total HBM data-bus GB/s");
+                    controller.data_bus_gbps = rate;
+                } else if (option == "data-pin-gbps" && !controller.data_pin_gbps) {
+                    double rate;
+                    require(bool(input >> rate) && std::isfinite(rate) && rate > 0,
+                            "Expected positive HBM data rate per pin in Gb/s");
+                    controller.data_pin_gbps = rate;
+                } else if (option == "column-data-latency" && !controller.column_timing) {
+                    double read_latency, write_latency;
+                    require(bool(input >> read_latency >> write_latency), "Expected HBM read and write column-to-data ns");
+                    controller.column_timing = HbmColumnTiming{GpuReplaySupply::ticks(read_latency),
+                                                               GpuReplaySupply::ticks(write_latency)};
+                } else if (option == "refresh-window" && !controller.refresh_window) {
+                    double interval, unavailable;
+                    require(bool(input >> interval >> unavailable), "Expected HBM refresh interval and unavailable time in ns");
+                    controller.refresh_window = HbmRefreshWindow{GpuReplaySupply::ticks(interval),
+                                                                 GpuReplaySupply::ticks(unavailable)};
+                } else if (option == "bank-row-timing" && !controller.bank_timing) {
+                    HbmBankTiming bank{};
+                    require(bool(input >> bank.banks >> bank.row_bytes), "Expected HBM banks and row bytes per pseudo-channel");
+                    for (auto* time : {&bank.rcd, &bank.rp, &bank.ras, &bank.rtp, &bank.wr, &bank.rrd_short,
+                                       &bank.rrd_long, &bank.faw, &bank.ccd_short, &bank.ccd_long}) {
+                        double ns;
+                        require(bool(input >> ns), "Expected ten HBM bank timing fields in ns");
+                        *time = GpuReplaySupply::ticks(ns);
+                    }
+                    controller.bank_timing = bank;
+                } else require(false, "Unknown or repeated HBM topology option");
                 continue;
             }
             HbmAddressWindow window{};
@@ -1967,7 +2194,9 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                     "Multiple Attention templates share a shape");
         }
     }
-    const ForwardBuffers buffers(local_weights_end, ceiling.m, workspace, max_attention_splits);
+    const ForwardBuffers buffers(local_weights_end, ceiling.m, workspace, max_attention_splits,
+                                 service && std::getenv("V3_NORM_IN_PLACE"), service && input_copy_replay,
+                                 service && scalar_scan);
     const auto trace_stack_base = buffers.end + 2*page_bytes + page_aligned(static_cast<Address>(kv_capacity)*8);
     const auto decode_indices = attention_trace_mode ? trace_stack_base + hardware.sms*attention_trace::stack_slot_bytes
                               : service ? buffers.end : page_aligned(local_weights_end + workspace);
@@ -2080,8 +2309,9 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
         require(stream.eof() && !slot_partitions.empty(), "Invalid Attention slot partition file");
     }
     const auto peer_hit_ns = a100_l2_peer_hit_cycles * 1000 / hardware.sm_mhz;
+    const auto slice_timing = l2_slices(&geometry);
     Cache cache(a100_l2_bytes, hardware.l2_lookup, hardware.l2_rate, supply, service, false, service,
-                geometry, peer_hit_ns, l2_write_back);
+                geometry, peer_hit_ns, l2_write_back, hbm_sector_fill, slice_timing);
     QkvPrefetch prefetch(supply, prefetch_config, layer_routes, address_qkv, ceiling.b_bytes());
     std::vector<unsigned> slots;
     std::vector<bool> active_slot(kv_capacity);
@@ -2104,6 +2334,20 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
         }
     };
     std::ofstream trace(std::string(argv[5]) + "/model_nodes.csv");
+    const bool overlap_split_epilogue = std::getenv("V3_OVERLAP_SPLIT_EPILOGUE") != nullptr;
+    std::ofstream qkv_panel_trace;
+    if (std::getenv("V3_QKV_PANEL_TRACE")) {
+        qkv_panel_trace.open(std::string(argv[5]) + "/decode_qkv_layer0_panels.csv");
+        require(qkv_panel_trace.is_open(), "Could not open Decode QKV panel trace");
+    }
+    unsigned decode_loop_ldmatrix = 0, decode_prologue_ldmatrix = 0;
+    if (const auto* counts = std::getenv("V3_DECODE_QKV_LDSM_PROFILE")) {
+        std::istringstream input(counts);
+        std::string extra;
+        require(bool(input >> decode_loop_ldmatrix >> decode_prologue_ldmatrix) &&
+                decode_loop_ldmatrix && decode_prologue_ldmatrix && !(input >> extra),
+                "Invalid Decode QKV loop/prologue instruction profile");
+    }
     require(bool(trace), "Could not open model trace");
     trace << "step,phase,layer," << node_header
           << ",aggregate_hbm_read,aggregate_hbm_write,aggregate_weight_read,host_release_ns,host_wait_ns,"
@@ -2117,6 +2361,7 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     if (demand) trace << ",attention_head_mode,attention_heads_per_wave,gate_up_k_panels,gate_up_m_tiles,"
                          "node_l2_request_sectors,node_l2_lookup_miss_sectors,"
                          "node_l2_new_hbm_sectors,node_cache_bypass_bytes";
+    if (hbm_sector_fill) trace << ",node_l2_hbm_refill_extra_bytes";
     if (attention_resident) trace << ",attention_resident_ctas,gpu_l2_capacity_bytes";
     if (attention_trace_mode) trace << ",attention_trace_used,attention_trace_l2_stack_sectors,"
         "attention_k_hbm_bytes,attention_v_hbm_bytes,attention_stack_hbm_bytes,attention_other_hbm_bytes,"
@@ -2246,7 +2491,9 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                     weight_read <= local_weights - weight_offset && accumulator_read <= read &&
                     release >= previous_release && release < no_deadline - start && panels > 0 &&
                     (panels == 1 || (!decode && (role == "oproj" || role == "gate_up" || role == "down")) ||
-                     (grouped_hbm && role == "qkv")),
+                     (grouped_hbm && role == "qkv") ||
+                     (service && qk_grid_stride && role == "qknorm") ||
+                     (service && elementwise_operands && role == "activation")),
                     "Invalid model graph node");
             Address attention_l2 = 0, attention_read = 0, attention_write = 0;
             const bool use_attention = calibrated_attention && !decode && role == "prefill_attention";
@@ -2260,9 +2507,13 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
             std::string_view metadata_kernel;
             constexpr std::string_view prefix_role = "infrastructure_kernel:";
             if (role.compare(0, prefix_role.size(), prefix_role) == 0) {
-                require(metadata_replay, "Metadata kernel requires --metadata-replay");
                 // Keep role and kernel as separate identities in the node ledger.
                 metadata_kernel = std::string_view(role).substr(prefix_role.size());
+                const bool scalar_kernel = metadata_kernel == "DeviceScanInitKernel" || metadata_kernel == "DeviceScanKernel" ||
+                                           metadata_kernel == "get_num_kv_splits_triton";
+                require(metadata_replay || (service && input_copy_replay && metadata_kernel == "_small_copy_kernel") ||
+                        (service && scalar_scan && scalar_kernel),
+                        "Metadata kernel requires its replay option");
             }
             Time host_sync_wait = 0;
             if (advanced) {
@@ -2293,7 +2544,9 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                         (!head_mode || (!decode && role == "prefill_attention")) &&
                         (!gemm.tm || (!decode && (role == "gate_up" || role == "oproj" || role == "down") &&
                                      (!accumulator_read || role == "down")) ||
-                                     (decode && role == "gate_up" && accumulator_read && gemm.wave_depth)) &&
+                                     (decode && role == "gate_up" && accumulator_read && gemm.wave_depth) ||
+                                     (decode && (role == "oproj" || role == "down") && !gemm.k_panels &&
+                                      !accumulator_read)) &&
                         (!gemm.wave_depth || ((role == "oproj" || (decode && role == "gate_up")) &&
                                               gemm.k_panels && gemm.wave_depth <= 16)) &&
                         (!gemm.wave_partitions || (gemm.wave_depth && !decode)),
@@ -2343,6 +2596,9 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                 attended[index] = true;
                 ++attentions;
             }
+            if (buffers.norm_in_place && role == "norm1") {
+                supply.select_activation(index == 0 ? std::nullopt : std::optional{buffers.down_output()});
+            }
             const auto before = prefetch_enabled ? before_wait : supply.counters();
             const auto begin = supply.now();
             prefetch.on_node(index);
@@ -2357,16 +2613,21 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
             GpuCacheStats node_cache{};
             std::array<GpuCacheStats, attention_trace::objects> by_object{};
             attention_trace::Result attention_timing{};
-            if (metadata_kernel == "create_flashinfer_kv_indices_triton") {
-                require(read == (past+shape.m) * sizeof(std::int32_t) &&
-                        write == (past+shape.m) * sizeof(std::int64_t), "Invalid KV index table shape");
-                cache.discard_packet({Route::hbm, decode_indices, write});
+            if (metadata_kernel == "_small_copy_kernel") {
+                require(input_copy_replay && read == (3 * shape.m + 2) * sizeof(std::int64_t) && write == read,
+                        "Invalid eager input copy shape");
+                run_input_copy(supply, cache, buffers, shape.m, delay, node_cache);
+            } else if (metadata_kernel == "create_flashinfer_kv_indices_triton") {
+                const auto entries = kv_index_replay && !decode ? past : past + shape.m;
+                require(read == entries * sizeof(std::int32_t) &&
+                        write == entries * sizeof(std::int64_t), "Invalid KV index table shape");
+                if (write) cache.discard_packet({Route::hbm, decode_indices, write});
                 unsigned header = 0;
                 group_read(cache, local_view(buffers.metadata, 16), false, node_cache, header);
                 supply.run_until([&] { return header == 0; });
                 const auto payload = local_view(slot_table, read);
                 const auto indices = local_view(decode_indices, write);
-                groups = ceil_div(past+shape.m, 512);
+                groups = std::max<Address>(1, ceil_div(entries, 512));
                 const auto chunk = [](GpuAccess range, unsigned g, Address bytes) {
                     const auto offset = g * bytes;
                     return local_view(range.address + offset, std::min(range.span_bytes - offset, bytes));
@@ -2378,11 +2639,22 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                     [&](unsigned g, unsigned& pending) {
                         group_write(supply, cache, chunk(indices, g, 512 * sizeof(std::int64_t)), pending);
                     }, stream_read_depth);
+            } else if (scalar_scan && metadata_kernel == "DeviceScanInitKernel") {
+                require(!read && write == scalar_scan_status_bytes, "Invalid CUB scalar initialization");
+                run_tensor_groups(supply, cache, {}, {local_view(buffers.scan_status, write)},
+                                  std::nullopt, 1, delay, node_cache);
+            } else if (scalar_scan && metadata_kernel == "get_num_kv_splits_triton") {
+                require(decode && read == sizeof(std::int64_t) && write == 2 * sizeof(std::int32_t),
+                        "Invalid Decode split metadata");
+                run_tensor_groups(supply, cache, {local_view(buffers.split_length, read)},
+                                  {local_view(buffers.split_count, sizeof(std::int32_t)),
+                                   local_view(buffers.uneven_batch, sizeof(std::int32_t))},
+                                  std::nullopt, 1, delay, node_cache);
             } else if (!metadata_kernel.empty()) {
                 require(read <= 8 && write == 8, "Invalid scalar metadata kernel");
                 const auto scan_init = metadata_kernel == "DeviceScanInitKernel";
                 const auto scan = metadata_kernel == "DeviceScanKernel";
-                const auto src = local_view(buffers.metadata + (scan ? 16 : 0), read);
+                const auto src = local_view(buffers.metadata + (scan ? (scalar_scan ? 8 : 16) : 0), read);
                 const auto dst = local_view(buffers.metadata + (scan_init ? 16 : scan ? 24 : 0), write);
                 run_tensor_groups(supply, cache, {src}, {dst}, std::nullopt, 1, delay, node_cache);
             } else if (use_attention) {
@@ -2398,7 +2670,18 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                 groups = 1;
                 require(!(read || write || weight_read), "Address-level QKV already supplies its own traffic");
                 supply.advance_by(GpuReplaySupply::ticks(delay));
-                Replay replay(shape, hw, supply, cache, nullptr);
+                const bool panel_trace = qkv_panel_trace.is_open() && decode && iteration == 1 && index == 0;
+                auto compute_hw = hw;
+                unsigned prologue_ldmatrix = 0;
+                if (decode && decode_loop_ldmatrix) {
+                    require(shape.gz == 1 && decode_loop_ldmatrix <= hw.ldmatrix &&
+                            decode_prologue_ldmatrix == hw.ldmatrix - decode_loop_ldmatrix,
+                            "Decode QKV launch does not match its instruction profile");
+                    compute_hw.ldmatrix = decode_loop_ldmatrix;
+                    prologue_ldmatrix = decode_prologue_ldmatrix;
+                }
+                Replay replay(shape, compute_hw, supply, cache, panel_trace ? &qkv_panel_trace : nullptr,
+                              panel_trace, prologue_ldmatrix);
                 replay.run();
                 qkv_counts = replay.total;
                 node_cache = replay.total;
@@ -2417,6 +2700,11 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                     stream_gemm_inputs(supply, src, shape.a_bytes(), weight, shape.b_bytes(), panels, delay, true);
                     local_transfer(supply, output, shape.c_bytes(), true);
                 }
+            } else if (service && qk_grid_stride && role == "qknorm") {
+                run_qknorm_iterations(supply, cache, shape, find_object(objects, index, role).access,
+                                      groups, panels, delay, node_cache);
+            } else if (service && elementwise_operands && role == "activation") {
+                run_activation_tiles(supply, cache, buffers, shape.m, groups, panels, delay, node_cache);
             } else if (service && (role == "kv_store" || role == "kv_pack_k" || role == "kv_pack_v")) {
                 require(layer_kv && !write && !weight_read, "Invalid grouped KV write");
                 groups = std::min(groups, shape.m);
@@ -2427,6 +2715,11 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
             } else if (service && (role == "decode_attention_tiles" || role == "prefill_attention")) {
                 if (!decode) groups = ceil_div(shape.m, prefill_attention_tile);
                 if (decode) {
+                    if (buffers.split_count) {
+                        unsigned pending = 0;
+                        group_read(cache, local_view(buffers.split_count, sizeof(std::int32_t)), false, node_cache, pending);
+                        supply.run_until([&] { return !pending; });
+                    }
                     require(groups <= max_attention_splits && write == groups*attention_partial_per_split,
                             "Invalid Decode Attention partial result size");
                     const auto split_tokens = 32*ceil_div(past + 1, 32*groups);
@@ -2474,8 +2767,8 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                 const auto projection = role == "oproj";
                 const auto down = role == "down";
                 const auto parallel = async_gemm_splits > 1;
-                const auto input = projection ? buffers.attention : down ? buffers.activated : buffers.normalized;
-                const auto output = parallel ? buffers.metadata : projection ? buffers.projection : down ? buffers.hidden : buffers.gate;
+                const auto input = projection ? buffers.attention : down ? buffers.activated : buffers.gate_input();
+                const auto output = parallel ? buffers.metadata : projection ? buffers.projection : down ? buffers.down_output() : buffers.gate;
                 const auto input_bytes = down ? ffn_vector_bytes : q_vector_bytes;
                 const auto output_bytes = projection || down ? q_vector_bytes : 2*ffn_vector_bytes;
                 const auto expected_write = shape.m * output_bytes * async_gemm_splits * (parallel ? 2 : 1);
@@ -2488,15 +2781,15 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                 const auto bytes_per_split = 2*ffn_vector_bytes;
                 require(!(accumulator_read % bytes_per_split) && write == bytes_per_split + accumulator_read,
                         "Invalid Decode Split-K output size");
-                groups = run_decode_splitk(supply, cache, local_view(buffers.normalized, q_vector_bytes),
+                groups = run_decode_splitk(supply, cache, local_view(buffers.gate_input(), q_vector_bytes),
                     find_object(objects, index, role).access, local_view(buffers.gate, bytes_per_split),
                     bytes_per_split/element_bytes, q_vector_bytes/element_bytes, write/bytes_per_split,
                     gemm, hw.sms, address_dependent_hbm, delay, node_cache);
             } else if (gemm.tm) {
                 const auto projection = role == "oproj";
                 const auto down = role == "down";
-                const auto input = projection ? buffers.attention : down ? buffers.activated : buffers.normalized;
-                const auto output = projection ? buffers.projection : down ? buffers.hidden : buffers.gate;
+                const auto input = projection ? buffers.attention : down ? buffers.activated : buffers.gate_input();
+                const auto output = projection ? buffers.projection : down ? buffers.down_output() : buffers.gate;
                 const auto input_bytes = down ? ffn_vector_bytes : q_vector_bytes;
                 const auto output_bytes = projection || down ? q_vector_bytes : 2*ffn_vector_bytes;
                 const auto& weight = find_object(objects, index, role).access;
@@ -2507,15 +2800,20 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                 groups = run_gemm_tiles(supply, cache, local_view(input, shape.m*input_bytes), weight,
                                         local_view(output, bytes_per_split), shape.m, output_bytes/element_bytes,
                                         input_bytes/element_bytes, splits, gemm, delay, node_cache, projection || down,
-                                        cold_weight_waves && !gemm.wave_partitions);
+                                        cold_weight_waves && !gemm.wave_partitions, overlap_split_epilogue);
             } else if (service) {
                 if (role == "decode_attention_reduce") {
+                    if (buffers.split_count) {
+                        unsigned pending = 0;
+                        group_read(cache, local_view(buffers.split_count, sizeof(std::int32_t)), false, node_cache, pending);
+                        supply.run_until([&] { return !pending; });
+                    }
                     read = partial_bytes.at(index);
                     require(read, "Decode reduction has no partial result");
                 }
                 run_bound_node(supply, cache, objects, buffers, role, index, shape, past, decode, groups, delay,
                                read, write, accumulator_read, token_ids, node_cache, decode_stream, activation_stream,
-                               node_replay);
+                               node_replay, rope_fp32_table, elementwise_operands);
             } else if (panels == 1) {
                 local_transfer(supply, kv_end + weight_offset, weight_read, false);
                 local_transfer(supply, local_weights_end, read, false);
@@ -2531,7 +2829,7 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
             if (return_rate != decode_return_rates.end()) supply.set_hbm_gpu_return_rate(config.gpu_return.bytes_per_ns);
             if (service) {
                 const auto& after = supply.counters();
-                require(node_cache.misses ==
+                require(node_cache.misses + node_cache.hbm_refill_extra_bytes ==
                             (after.hbm_local_read - before.hbm_local_read) +
                             (after.hbm_replica_read - before.hbm_replica_read) + (after.lhb_read - before.lhb_read),
                         "GPU read misses do not match Hybrid demand bytes");
@@ -2567,6 +2865,7 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                               << ',' << node_cache.request_sectors << ','
                               << node_cache.lookup_miss_sectors << ',' << node_cache.new_hbm_sectors << ','
                               << node_cache.bypass_bytes;
+            if (hbm_sector_fill) trace << ',' << node_cache.hbm_refill_extra_bytes;
             if (attention_resident) trace << ',' << attention_ctas.resident << ',' << cache.capacity_bytes();
             if (attention_trace_mode) {
                 namespace tr = attention_trace;
@@ -2636,9 +2935,27 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                   << ",\n  \"peak_hbm_write_queue\": " << counts.peak_hbm_write_queue
                   << ",\n  \"hbm_gpu_read_wire_fs\": " << counts.hbm_gpu_read_wire_fs
                   << ",\n  \"hbm_gpu_read_overlaps_staged_fs\": " << counts.hbm_gpu_read_overlaps_staged_fs;
+        if (config.hbm_topology->data_bus_gbps)
+            resources << ",\n  \"hbm_data_bus_gbps\": " << *config.hbm_topology->data_bus_gbps;
+        if (config.hbm_topology->data_pin_gbps) {
+            const auto rate = *config.hbm_topology->data_pin_gbps * HbmTopology::pseudo_channel_bytes_per_beat;
+            resources << ",\n  \"hbm_data_pin_gbps\": " << *config.hbm_topology->data_pin_gbps
+                      << ",\n  \"hbm_data_pseudo_channel_gbps\": " << rate
+                      << ",\n  \"hbm_data_bus_gbps\": " << rate * 2 * config.hbm_topology->channels;
+        }
         if (config.hbm_topology->credit_until_completion)
             resources << ",\n  \"hbm_credit_wait_intervals\": " << counts.hbm_credit_wait_intervals;
+        if (const auto& bank = config.hbm_topology->bank_timing)
+            resources << ",\n  \"hbm_banks_per_pseudo_channel\": " << bank->banks
+                      << ",\n  \"hbm_row_bytes\": " << bank->row_bytes
+                      << ",\n  \"hbm_bank_activations\": " << counts.hbm_bank_activations
+                      << ",\n  \"hbm_bank_precharges\": " << counts.hbm_bank_precharges
+                      << ",\n  \"hbm_bank_row_hits\": " << counts.hbm_bank_row_hits
+                      << ",\n  \"hbm_bank_early_activations\": " << counts.hbm_bank_early_activations
+                      << ",\n  \"hbm_bank_early_precharges\": " << counts.hbm_bank_early_precharges;
     }
+    resources << ",\n  \"separate_hbm_gpu_return\": " << (config.separate_hbm_gpu_return &&
+                  !(config.hbm_topology && config.hbm_topology->effective_read_service) ? "true" : "false");
     if (l2_write_back) {
         resources << ",\n  \"gpu_l2_store_payload_bytes\": " << cache.stored_bytes()
                   << ",\n  \"gpu_l2_dirty_resident_sectors\": " << cache.dirty_sectors()
@@ -2646,6 +2963,16 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                   << ",\n  \"hbm_l2_writeback_completed_bytes\": " << counts.hbm_l2_writeback_completed_bytes
                   << ",\n  \"hbm_l2_writeback_read_deferrals\": " << counts.hbm_l2_writeback_read_deferrals
                   << ",\n  \"peak_hbm_l2_writeback_in_flight_bytes\": " << counts.peak_hbm_l2_writeback_in_flight_bytes;
+    }
+    if (geometry.a100_slices) {
+        resources << ",\n  \"gpu_l2_slice_mapping\": \"xor\""
+                  << ",\n  \"gpu_l2_slice_return\": " << (slice_timing.independent_return ? "true" : "false")
+                  << ",\n  \"gpu_l2_cross_slice_merge_ns\": ";
+        if (slice_timing.cross_slice_merge_ns) resources << *slice_timing.cross_slice_merge_ns;
+        else resources << "null";
+        resources << ",\n  \"gpu_l2_late_cross_slice_refills\": " << cache.late_cross_slice_refills()
+                  << ",\n  \"gpu_l2_peak_slice_return_bytes\": " << cache.peak_slice_return_bytes()
+                  << ",\n  \"gpu_l2_slice_return_wait_ns\": " << cache.slice_return_wait_ns();
     }
     if (prefetch_enabled) {
         resources << ",\n  \"prefetch_issued\": " << counts.prefetch_issued
@@ -2699,6 +3026,7 @@ int attention_kernel(int argc, char** argv) {
     };
     auto local_end = 2 * o_base;
     std::optional<GpuL2Geometry> geometry = a100_l2_geometry();
+    bool standard_geometry = true;
     std::vector<int> partitions;
     bool partition_by_slot = false;
     auto timing = attention_trace::a100_timing(resident, entry_ns, sm_mhz, sm_warp_issue);
@@ -2706,6 +3034,7 @@ int attention_kernel(int argc, char** argv) {
     if (argc >= 9) {
         require(use_trace, "Captured Attention layout and dispatch require a trace");
         const std::string_view l2 = argv[6];
+        standard_geometry = l2 == "a100";
         if (l2 == "shared") {
             require(std::string_view(argv[7]) == "0", "Shared L2 has no configurable ways");
             geometry.reset();
@@ -2798,7 +3127,8 @@ int attention_kernel(int argc, char** argv) {
     config.hbm_local_bytes = config.hbm_capacity = local_end;
     GpuReplaySupply supply(config, nullptr, Route::hbm, 1, 1, {});
     const double remote_hit_ns = geometry && geometry->partitions == 2 ? a100_l2_peer_hit_cycles * 1000 / sm_mhz : 0;
-    Cache cache(a100_l2_bytes, 165, 5000, supply, true, true, true, geometry, remote_hit_ns);
+    const auto slice_timing = l2_slices(geometry ? &*geometry : nullptr, standard_geometry);
+    Cache cache(a100_l2_bytes, 165, 5000, supply, true, true, true, geometry, remote_hit_ns, false, false, slice_timing);
     const std::vector<unsigned> slots;
     LayerKv layer(supply, cache, slots, packed, 0, tokens);
     GpuCacheStats stats;
@@ -2839,7 +3169,11 @@ int attention_kernel(int argc, char** argv) {
     for (const char* object : attention_trace::names) output << ',' << object << "_hbm_read_bytes";
     if (local_l1) output << ",stack_l1_requests,stack_l1_hits,stack_l1_misses,stack_l1_bypass";
     output << ",l2_model,l2_capacity_bytes,key_phase_wait_cta_ns,value_phase_wait_cta_ns,"
-              "value_prepare_wait_cta_ns,l2_replication,post_pv_wait_cta_ns\n";
+              "value_prepare_wait_cta_ns,l2_replication,post_pv_wait_cta_ns";
+    if (geometry && geometry->a100_slices)
+        output << ",l2_slice_mapping,l2_slice_merge_ns,l2_slice_return,late_cross_slice_refills,"
+                  "peak_slice_return_bytes,slice_return_wait_ns";
+    output << '\n';
     output << std::setprecision(15) << tokens << ',' << demand_source << ',' << stats.request_sectors << ','
            << stats.lookup_miss_sectors << ',' << stats.merged << ',' << stats.new_hbm_sectors << ','
            << bus.hbm_local_read << ',' << bus.hbm_local_write << ','
@@ -2855,6 +3189,12 @@ int attention_kernel(int argc, char** argv) {
     else output << ",,,";
     output << ',' << (geometry && geometry->partitions == 2 ? replication_name(geometry->replication) : "n/a") << ',';
     if (program) output << observed.post_pv_wait_ns;
+    if (geometry && geometry->a100_slices) {
+        output << ",xor,";
+        if (slice_timing.cross_slice_merge_ns) output << *slice_timing.cross_slice_merge_ns;
+        output << ',' << slice_timing.independent_return << ',' << cache.late_cross_slice_refills()
+               << ',' << cache.peak_slice_return_bytes() << ',' << cache.slice_return_wait_ns();
+    }
     output << '\n';
     require(bool(output.flush()), "Could not flush Attention counters");
     return 0;
@@ -2919,8 +3259,10 @@ int sc_main(int argc, char** argv) {
         std::unique_ptr<SystemCDevice> device;
         if (route != Route::hbm) device = std::make_unique<SystemCDevice>();
         GpuReplaySupply supply(config, device.get(), route, layout.a_bytes(), layout.b_bytes(), {}, layout.c_bytes());
+        auto geometry = a100_l2_geometry();
+        const auto slice_timing = l2_slices(&geometry);
         Cache cache(a100_l2_bytes, hw.l2_lookup, hw.l2_rate, supply, demand, false, true,
-                    a100_l2_geometry(), a100_l2_peer_hit_cycles * 1000 / hw.sm_mhz);
+                    geometry, a100_l2_peer_hit_cycles * 1000 / hw.sm_mhz, false, false, slice_timing);
         Replay replay(layout, hw, supply, cache, &trace);
         if (state == "warm") {
             if (route == Route::staged) {

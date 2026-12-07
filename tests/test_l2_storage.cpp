@@ -64,6 +64,22 @@ void compact_block() {
     check(traffic.misses == 48, "Evicted compact page unexpectedly hit");
 }
 
+void sector_fill() {
+    GpuReplaySupply supply(config(), nullptr, Route::hbm, 0, 0, {});
+    GpuL2 cache(page_bytes, 1, 32, supply, false, false, true, {}, 0, false, true);
+    GpuCacheStats traffic{};
+    unsigned completed = 0;
+    const auto done = [&](double) { ++completed; };
+    cache.read({Route::hbm, 8, 8}, false, traffic, done);
+    cache.read({Route::hbm, 24, 8}, false, traffic, done);
+    supply.drain();
+    cache.read({Route::hbm, 0, 32}, false, traffic, done);
+    supply.drain();
+    check(completed == 3 && supply.counters().hbm_local_read == 32 && traffic.misses == 8 &&
+          traffic.merged == 8 && traffic.hit == 32 && traffic.hbm_refill_extra_bytes == 24,
+          "Aligned HBM refill failed to share and publish a full sector");
+}
+
 void write_back(std::optional<GpuL2Geometry> geometry) {
     auto settings = config();
     settings.hbm_topology = HbmTopologyConfig{1, 256, 2, 2, 2, fs_per_ns, 2 * fs_per_ns, 2 * fs_per_ns,
@@ -123,14 +139,62 @@ void independent_read_fragments() {
           "A dirty sector delayed an unrelated read fragment");
 }
 
+GpuL2Geometry slice_geometry() {
+    GpuL2Geometry geometry{2, 16, 0x122000};
+    geometry.a100_slices = true;
+    return geometry;
+}
+
+void slice_merge_window() {
+    GpuReplaySupply supply(config(), nullptr, Route::hbm, 0, 0, {});
+    GpuL2 cache(40ULL << 20, 1, 32, supply, false, false, true, slice_geometry(), 0, false, false, {{4}, false});
+    GpuCacheStats traffic{};
+    unsigned done = 0;
+    const auto read = [&](int partition) {
+        cache.read({Route::hbm, 0, 32}, false, traffic, [&](double) { ++done; }, 1, partition);
+    };
+    read(0);
+    supply.schedule(2, [&](double) { read(1); });  // Early arrivals can share across slices.
+    supply.schedule(8, [&](double) { read(0); });  // Same-slice merge still applies.
+    supply.schedule(8, [&](double) { read(1); });  // Late arrival in the other slice starts a fill.
+    supply.schedule(9, [&](double) { read(1); });  // It can share that slice's newer fill.
+    supply.drain();
+    check(done == 5 && traffic.request_sectors == 5 && traffic.lookup_miss_sectors == 5 &&
+          traffic.new_hbm_sectors == 2 && traffic.merged == 96 &&
+          supply.counters().hbm_local_read == 64 && cache.late_cross_slice_refills() == 1,
+          "Slice merge lost an early/shared fill or counted a false fresh read");
+}
+
+void slice_return_queues() {
+    const auto geometry = slice_geometry();
+    const GpuL2Tags tags(40ULL << 20, geometry);
+    check(tags.slice(0, 0) == tags.slice(128, 0) && tags.slice(0, 0) != tags.slice(256, 0) &&
+          tags.slice(0, 0) != tags.slice(0, 1), "Slice address mapping violates the documented stripe");
+    GpuReplaySupply supply(config(), nullptr, Route::hbm, 0, 0, {});
+    GpuL2 cache(40ULL << 20, 1, 80, supply, false, false, true, geometry, 0, false, false, {{}, true});
+    cache.prime({Route::hbm, 0, 288});
+    GpuCacheStats traffic{};
+    std::array<double, 3> completion{};
+    for (unsigned i = 0; i < completion.size(); ++i)
+        cache.read({Route::hbm, i * 128, 32}, false, traffic,
+                   [&, i](double at) { completion[i] = at; }, 1, 0);
+    supply.drain();
+    check(completion == std::array<double, 3>{33, 65, 33} && traffic.hit == 96 &&
+          !supply.counters().hbm_local_read && cache.peak_slice_return_bytes() == 64 &&
+          cache.slice_return_wait_ns() == 32, "Slice return streams did not share and overlap as expected");
+}
+
 }  // namespace
 
 int main() {
     cross_line({});
     cross_line(GpuL2Geometry{2, 2, 128});
     compact_block();
+    sector_fill();
     write_back({});
     write_back(GpuL2Geometry{1, 1, 0});
     independent_read_fragments();
-    std::cout << "cross-line fill, compact-page eviction and dirty-sector writeback passed\n";
+    slice_merge_window();
+    slice_return_queues();
+    std::cout << "L2 storage, dirty-sector writeback, slice merge and slice return passed\n";
 }

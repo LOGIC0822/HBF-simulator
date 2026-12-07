@@ -64,9 +64,7 @@ case "$mode" in
         mkdir "$headers"
         cp "$pilot/native"/*.hpp "$pilot/gpu_simulator/longbench"/*.hpp "$headers/"
         cp "$src"/*.hpp "$src"/*.cpp "$headers/"
-        if [[ $mode == --tag-probe ]]; then
-            cp "$src/experiments/gpu_l2_tags.hpp" "$headers/"
-        fi
+        cp "$src/experiments/gpu_l2_tags.hpp" "$headers/"
         includes=(-I"$headers" -I"$pilot/gpu_simulator/gemm")
         if [[ $mode == --test-l2 ]]; then
             sources=("$experiment/tests/test_l2_storage.cpp" "$headers/memory.cpp")
