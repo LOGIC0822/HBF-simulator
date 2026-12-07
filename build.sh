@@ -35,9 +35,10 @@ case "$mode" in
     --test-l2) target=test_l2_storage ;;
     --writeback) target=hbf_kv_save_benchmark ;;
     --test-writeback) target=test_hbf_writeback_sdk ;;
+    --test-read-coalescing) target=test_read_coalescing ;;
     --test-hbm-topology) target=test_hbm_topology ;;
     *)
-        printf 'Usage: %s [--probe|--tag-probe|--test-l2|--writeback|--test-writeback|--test-hbm-topology]\n' "$0" >&2
+        printf 'Usage: %s [--probe|--tag-probe|--test-l2|--writeback|--test-writeback|--test-read-coalescing|--test-hbm-topology]\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -54,6 +55,9 @@ case "$mode" in
         ;;
     --test-writeback)
         sources=("$experiment/tests/test_systemc_writeback.cpp" "$src/memory.cpp" "$src/systemc_device.cpp")
+        ;;
+    --test-read-coalescing)
+        sources=("$experiment/tests/test_read_coalescing.cpp" "$src/memory.cpp" "$src/systemc_device.cpp")
         ;;
     --test-hbm-topology)
         sources=("$experiment/tests/test_hbm_topology.cpp" "$src/memory.cpp" "$src/systemc_device.cpp")

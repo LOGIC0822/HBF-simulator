@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <unordered_map>
 
 #include <ssn_hbf.hpp>
 
@@ -28,6 +29,7 @@ public:
     }
 
     std::unique_ptr<ssn::hbf::device> device;
+    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> batches;
 };
 
 SystemCDevice::SystemCDevice() : impl_(std::make_unique<Impl>()) {}
@@ -36,14 +38,27 @@ SystemCDevice::~SystemCDevice() = default;
 Address SystemCDevice::capacity() const { return impl_->device->capacity_bytes(); }
 
 Submit SystemCDevice::submit(std::uint64_t id, Address page, Time now) {
-    return submit_page(id, page, now, false);
+    return submit_request(id, page, page_bytes, now, false);
+}
+
+std::size_t SystemCDevice::max_read_pages() const {
+    return impl_->device->info().max_request_bytes / page_bytes;
+}
+
+Submit SystemCDevice::submit_read_pages(const std::vector<std::uint64_t>& ids, Address base, Time now) {
+    const auto window = max_read_pages();
+    if (!window || base % page_bytes || ids.empty() ||
+        ids.size() > window - (base/page_bytes) % window) return Submit::rejected;
+    const auto status = submit_request(ids.front(), base, ids.size()*page_bytes, now, false);
+    if (status == Submit::accepted && ids.size() > 1) impl_->batches.emplace(ids.front(), ids);
+    return status;
 }
 
 Submit SystemCDevice::submit_write(std::uint64_t id, Address page, Time now) {
-    return submit_page(id, page, now, true);
+    return submit_request(id, page, page_bytes, now, true);
 }
 
-Submit SystemCDevice::submit_page(std::uint64_t id, Address page, Time now, bool write) {
+Submit SystemCDevice::submit_request(std::uint64_t id, Address base, Address bytes, Time now, bool write) {
     if (now < ssn::hbf::now_fs()) throw std::logic_error("Partner SDK clock is ahead of the host");
     if (now > impl_->device->info().time_horizon_fs) return Submit::rejected;
     if (now > ssn::hbf::now_fs() && !advance(now).empty()) {
@@ -51,7 +66,7 @@ Submit SystemCDevice::submit_page(std::uint64_t id, Address page, Time now, bool
     }
     using ssn::hbf::submit_result;
     const auto operation = write ? ssn::hbf::op::write : ssn::hbf::op::read;
-    const auto status = impl_->device->submit(id, operation, page, page_bytes);
+    const auto status = impl_->device->submit(id, operation, base, bytes);
     if (status == submit_result::accepted) return Submit::accepted;
     if (status == submit_result::busy_backpressure) return Submit::busy;
     return Submit::rejected;
@@ -85,14 +100,22 @@ std::vector<DeviceCompletion> SystemCDevice::advance(Time deadline) {
             std::vector<DeviceCompletion> completions;
             completions.reserve(result.size());
             for (const auto& c : result) {
+                const auto batch = impl_->batches.extract(c.req_id);
+                const auto pages = batch.empty() ? 1 : batch.mapped().size();
+                const auto bytes = pages*page_bytes;
                 if ((c.operation != ssn::hbf::op::read && c.operation != ssn::hbf::op::write) ||
-                    c.requested_bytes != page_bytes ||
+                    (!batch.empty() && c.operation != ssn::hbf::op::read) ||
+                    c.requested_bytes != bytes ||
                     c.completion_ts_fs != now) {
                     throw std::logic_error("Invalid partner SDK page completion");
                 }
-                completions.push_back({c.req_id, c.completion_ts_fs,
-                                       c.status_code == 0 && c.transferred_bytes == page_bytes &&
-                                           c.burst_count == 1});
+                const bool ok = c.status_code == 0 && c.transferred_bytes == bytes &&
+                                c.burst_count == pages;
+                if (batch.empty()) {
+                    completions.push_back({c.req_id, c.completion_ts_fs, ok});
+                } else {
+                    for (const auto id : batch.mapped()) completions.push_back({id, c.completion_ts_fs, ok});
+                }
             }
             return completions;
         }

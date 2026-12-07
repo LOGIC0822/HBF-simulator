@@ -14,6 +14,7 @@ using Time = std::uint64_t;  // femtoseconds
 using Address = std::uint64_t;
 constexpr Time fs_per_ns = 1'000'000;
 constexpr Address page_bytes = 4096;
+constexpr Address hbf_default_read_bytes = 128 * 1024;
 constexpr Address l2_sector_bytes = 32;
 constexpr Time no_deadline = std::numeric_limits<Time>::max();
 
@@ -32,6 +33,12 @@ public:
     virtual ~ReadDevice() = default;
     virtual Address capacity() const = 0;
     virtual Submit submit(std::uint64_t id, Address page, Time now) = 0;
+    virtual std::size_t max_read_pages() const { return 1; }
+    // IDs correspond to consecutive pages starting at base. A successful call
+    // produces one completion per ID. Credits are still reserved per page.
+    virtual Submit submit_read_pages(const std::vector<std::uint64_t>& ids, Address base, Time now) {
+        return ids.size() == 1 ? submit(ids.front(), base, now) : Submit::rejected;
+    }
     virtual Submit submit_write(std::uint64_t, Address, Time) { return Submit::rejected; }
     // A buffered device can regain capacity after its last host completion.
     virtual std::optional<Time> retry_at() { return {}; }
@@ -94,10 +101,16 @@ struct Config {
     bool tx_in_hbm = false;
     std::optional<HbmChannelConfig> hbm_channels{};
     std::optional<HbmTopologyConfig> hbm_topology{};
+    Address hbf_read_max_bytes = hbf_default_read_bytes;
+    // Drain a completed grouped read on the dedicated RX port before refilling it.
+    bool hbf_rx_forward_first = true;
+    // Fill the RX pipeline with shorter packets when two full cold read windows are already queued.
+    bool hbf_rx_prime = true;
 };
 
 struct Counters {
     std::uint64_t hbf_submitted = 0;
+    std::uint64_t hbf_sdk_read_requests = 0;
     std::uint64_t hbf_read_bytes = 0;
     std::uint64_t hbm_local_read = 0;
     std::uint64_t hbm_local_write = 0;
@@ -199,6 +212,8 @@ public:
     void set_hbm_gpu_return_rate(double bytes_per_ns);
     // 按不可变源页准备副本。回调时副本可读，且尚未产生 GPU 读取。
     void prepare_staged(Address page, Done ready);
+    // Prepare an aligned contiguous range and notify after its last page is readable.
+    void prepare_staged_pages(Address base, Address bytes, Done ready);
     // 只在有空闲资源时预取，不排入无界等待队列，也不因预取驱逐副本。
     Prefetch try_prefetch(Route route, Address page, Done ready);
     void write_local(Address address, Address bytes, Done done);

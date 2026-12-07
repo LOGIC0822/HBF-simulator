@@ -55,6 +55,7 @@ struct Transfer {
     std::function<void()> done;
     std::function<bool()> background;
     std::optional<ReplicaLocation> replica;
+    bool rx_forward = false;
 };
 
 struct Port {
@@ -96,11 +97,14 @@ struct Part {
     Done done;
     bool prepare_only = false;
     bool speculative = false;
+    // Zero keeps single-page and unaligned requests independent.
+    std::uint64_t read_group = 0;
 
     Address page() const { return address - address % page_bytes; }
 };
 
 enum class PageState { reserved, filling, ready };
+enum class ColdRead { first, deferred, collected, done };
 
 struct Replica {
     ReplicaLocation location;
@@ -155,7 +159,9 @@ struct PendingPages {
 struct Flight {
     std::uint64_t id;
     std::vector<Route> targets;
+    std::uint64_t read_group;
     bool accepted = false;
+    bool grouped = false;
 };
 
 struct Source {
@@ -197,7 +203,8 @@ public:
             config.rx_capacity > config.sram_capacity - config.lhb_capacity ||
             sram_tx_bytes > config.sram_capacity - config.lhb_capacity - config.rx_capacity ||
             config.tx_capacity % page_bytes || (config.tx_capacity && !device) ||
-            (device && !config.device_credits)) {
+            (device && !config.device_credits) || config.hbf_read_max_bytes < page_bytes ||
+            config.hbf_read_max_bytes > hbf_default_read_bytes || config.hbf_read_max_bytes % page_bytes) {
             throw std::invalid_argument("Invalid Hybrid memory configuration");
         }
         if (const auto channels = config.hbm_channels) {
@@ -348,13 +355,14 @@ public:
                 });
                 continue;
             }
+            const auto group = read_group(address, bytes);
             while (bytes) {
                 const Address size = std::min(bytes, page_bytes - address % page_bytes);
                 ++join->remaining;
                 ++counters_.read_segments;
                 admit_or_wait({route, address, size, [finish, address, size](Time at, bool ok, auto replica) {
                     finish({address, size}, at, ok, replica);
-                }});
+                }, false, false, group});
                 address += size;
                 bytes -= size;
             }
@@ -363,11 +371,24 @@ public:
     }
 
     void prepare_staged(Address page, Done ready) {
-        if (!ready || page % page_bytes != 0) throw std::invalid_argument("Invalid staged page preparation");
-        require_source(Route::staged, page, 1);
-        trace("staged_prepare_submit", Route::staged, page, page_bytes);
-        admit_or_wait({Route::staged, page, page_bytes,
-                       [ready = std::move(ready)](Time at, bool ok, auto) { ready(at, ok); }, true});
+        prepare_staged_pages(page, page_bytes, std::move(ready));
+    }
+
+    void prepare_staged_pages(Address base, Address bytes, Done ready) {
+        if (!ready || base % page_bytes || !bytes || bytes % page_bytes)
+            throw std::invalid_argument("Invalid staged page preparation");
+        require_source(Route::staged, base, bytes-page_bytes+1);
+        struct Join { Address pending; bool ok; Done ready; };
+        const auto join = std::make_shared<Join>(Join{bytes/page_bytes, true, std::move(ready)});
+        const auto group = read_group(base, bytes);
+        for (Address offset = 0; offset < bytes; offset += page_bytes) {
+            const auto page = base + offset;
+            trace("staged_prepare_submit", Route::staged, page, page_bytes);
+            admit_or_wait({Route::staged, page, page_bytes, [join](Time at, bool ok, auto) {
+                join->ok &= ok;
+                if (--join->pending == 0) join->ready(at, join->ok);
+            }, true, false, group});
+        }
         pump();
     }
 
@@ -498,14 +519,21 @@ private:
         require_range(address, bytes, std::prev(source)->second.valid_end);
     }
 
+    std::uint64_t read_group(Address address, Address bytes) {
+        if (config_.hbf_read_max_bytes == page_bytes || bytes <= page_bytes ||
+            address % page_bytes || bytes % page_bytes) return 0;
+        return next_read_group_++;
+    }
+
     void trace(const char* name, Route route, Address address, Address bytes, std::uint64_t id = 0,
                std::optional<ReplicaLocation> replica = {}) const {
         if (observer_) observer_({now_, name, route, address, bytes, id, replica});
     }
 
     void enqueue(Port& port, Route route, Address address, Address bytes, std::function<void()> done,
-                 std::function<bool()> background = {}, std::optional<ReplicaLocation> replica = {}) {
-        port.queue.push_back({route, address, bytes, std::move(done), std::move(background), replica});
+                 std::function<bool()> background = {}, std::optional<ReplicaLocation> replica = {},
+                 bool rx_forward = false) {
+        port.queue.push_back({route, address, bytes, std::move(done), std::move(background), replica, rx_forward});
         start(port);
     }
 
@@ -597,6 +625,13 @@ private:
         const auto required = [](const Transfer& x) { return !x.background || !x.background(); };
         auto next = std::find_if(port.queue.begin(), port.queue.end(), required);
         if (next == port.queue.end()) next = port.queue.begin();
+        if (&port == &rx_ && config_.hbf_rx_forward_first) {
+            const bool demand = required(*next);
+            const auto forward = std::find_if(port.queue.begin(), port.queue.end(), [&](const Transfer& transfer) {
+                return transfer.rx_forward && required(transfer) == demand;
+            });
+            if (forward != port.queue.end()) next = forward;
+        }
         auto request = std::move(*next);
         port.queue.erase(next);
         port.busy = true;
@@ -779,7 +814,7 @@ private:
             ++counters_.page_merges;
             returning->second.push_back(part.route);
         } else {
-            flights_.emplace(page, Flight{next_request_id_++, {part.route}});
+            flights_.emplace(page, Flight{next_request_id_++, {part.route}, part.read_group});
             update_shared_waiters(page);
         }
         entry.waiting.push_back(std::move(part));
@@ -872,32 +907,99 @@ private:
     void submit_queued() {
         if (device_busy_ || accepted_.size() >= config_.device_credits) return;
         if (accepted_.size() - accepted_writes_ < flights_.size()) submit_reads();
-        submit_writes();
+        if (cold_read_ != ColdRead::deferred) submit_writes();
     }
 
     void submit_reads() {
+        if (cold_read_ == ColdRead::deferred) return;
         std::vector<std::tuple<bool, std::uint64_t, Address>> queued;
         for (const auto& [page, flight] : flights_) {
             if (!flight.accepted) queued.emplace_back(background(flight.targets, page), flight.id, page);
         }
         // 先提交必需读，同级按页的准入顺序。尚未接收时，同页必需读可提升优先级。
         std::sort(queued.begin(), queued.end());
-        for (const auto& [priority, id, page] : queued) {
-            if (accepted_.size() >= config_.device_credits) break;
-            auto& flight = flights_.at(page);
-            const auto status = device_->submit(id, page, now_);
-            if (wait_for_device(status)) break;
-            if (status != Submit::accepted) {
-                schedule(now_, [this, page] { finish_device(page, false); });
-                flight.accepted = true;
-                continue;
+        std::vector<std::uint64_t> ids;
+        const auto sdk_pages = device_->max_read_pages();
+        if (!sdk_pages) throw std::logic_error("Device does not accept a complete read page");
+        const auto max_pages = std::min<std::size_t>(sdk_pages, config_.hbf_read_max_bytes/page_bytes);
+        std::size_t priming_pages = 0;
+        constexpr std::size_t stripe_pages = 16;
+        if (cold_read_ != ColdRead::done) {
+            // A short first response helps only when the host already has a cold burst ready.
+            // Wait until the end of the current tick to see simultaneous host submissions.
+            const bool can_prime = config_.rx && config_.hbf_rx_prime && max_pages == 2*stripe_pages &&
+                                   config_.device_credits - accepted_.size() >= 2*max_pages;
+            const auto full_window = [&](std::size_t first) {
+                if (first+max_pages > queued.size()) return false;
+                const auto [priority, id, base] = queued[first];
+                const auto group = flights_.at(base).read_group;
+                if (!group || (base/page_bytes) % sdk_pages) return false;
+                for (std::size_t offset = 0; offset < max_pages; ++offset) {
+                    const auto [candidate_priority, candidate_id, address] = queued[first+offset];
+                    const auto& candidate = flights_.at(address);
+                    if (candidate_priority != priority || address != base+offset*page_bytes ||
+                        candidate.read_group != group || candidate.targets.size() != 1 ||
+                        candidate.targets.front() != Route::staged) return false;
+                }
+                return true;
+            };
+            if (can_prime && full_window(0)) {
+                if (cold_read_ == ColdRead::first) {
+                    cold_read_ = ColdRead::deferred;
+                    schedule(now_, [this] {
+                        cold_read_ = ColdRead::collected;
+                        submit_queued();
+                    });
+                    return;
+                }
+                if (full_window(max_pages)) {
+                    const auto first = std::get<2>(queued.front());
+                    const auto second = std::get<2>(queued[max_pages]);
+                    if (std::get<0>(queued.front()) == std::get<0>(queued[max_pages]) &&
+                        second == first+max_pages*page_bytes &&
+                        flights_.at(first).read_group != flights_.at(second).read_group &&
+                        sources_.upper_bound(first) == sources_.upper_bound(second))
+                        priming_pages = 2*max_pages;
+                }
             }
-            flight.accepted = true;
-            accepted_.emplace(id, AcceptedRequest{page, false});
-            ++counters_.hbf_submitted;
+            cold_read_ = ColdRead::done;
+        }
+        for (std::size_t i = 0; i < queued.size() && accepted_.size() < config_.device_credits;) {
+            const auto [priority, id, page] = queued[i];
+            const auto group = flights_.at(page).read_group;
+            const auto until_boundary = sdk_pages - (page/page_bytes) % sdk_pages;
+            const auto packet_pages = i < priming_pages ? stripe_pages : max_pages;
+            const auto limit = std::min({packet_pages, until_boundary, config_.device_credits - accepted_.size()});
+            ids.assign(1, id);
+            while (group && ids.size() < limit && i + ids.size() < queued.size()) {
+                const auto [next_priority, next_id, next_page] = queued[i + ids.size()];
+                if (next_priority != priority || next_page != page + ids.size()*page_bytes ||
+                    flights_.at(next_page).read_group != group) break;
+                ids.push_back(next_id);
+            }
+            const auto status = device_->submit_read_pages(ids, page, now_);
+            if (wait_for_device(status)) break;
+            if (status == Submit::accepted) {
+                ++counters_.hbf_sdk_read_requests;
+                trace("sdk_read_transaction_accept", flights_.at(page).targets.front(),
+                      page, ids.size()*page_bytes, id);
+            }
+            for (std::size_t p = 0; p < ids.size(); ++p) {
+                const auto addr = page + p*page_bytes;
+                auto& flight = flights_.at(addr);
+                flight.accepted = true;
+                if (status != Submit::accepted) {
+                    schedule(now_, [this, addr] { finish_device(addr, false); });
+                    continue;
+                }
+                flight.grouped = ids.size() > 1;
+                accepted_.emplace(ids[p], AcceptedRequest{addr, false});
+                ++counters_.hbf_submitted;
+                trace("sdk_accept", flight.targets.front(), addr, page_bytes, ids[p]);
+            }
             counters_.peak_device_reads = std::max(counters_.peak_device_reads,
                                                    static_cast<std::uint32_t>(accepted_.size() - accepted_writes_));
-            trace("sdk_accept", flight.targets.front(), page, page_bytes, id);
+            i += ids.size();
         }
     }
 
@@ -1006,14 +1108,14 @@ private:
                 // 同页合并只占一次外部传输，完成后再分别填充目标副本。
                 const auto first = completed.targets.front();
                 returning_.emplace(page, std::move(completed.targets));
-                enqueue(hbf_return_, first, page, page_bytes, [this, page] {
+                enqueue(hbf_return_, first, page, page_bytes, [this, page, grouped = completed.grouped] {
                     auto arrived = returning_.extract(page);
                     update_shared_waiters(page);
-                    for (const auto route : arrived.mapped()) fill(route, page);
+                    for (const auto route : arrived.mapped()) fill(route, page, grouped);
                 }, [this, page] { return background(returning_.at(page), page); });
             } else {
                 update_shared_waiters(page);
-                for (const auto route : completed.targets) fill(route, page);
+                for (const auto route : completed.targets) fill(route, page, completed.grouped);
             }
         } else {
             update_shared_waiters(page);
@@ -1034,7 +1136,7 @@ private:
         wake_resources();
     }
 
-    void fill(Route route, Address page) {
+    void fill(Route route, Address page, bool grouped) {
         auto& replica = replicas(route).at(page);
         replica.state = PageState::filling;
         const auto location = replica.location;
@@ -1047,7 +1149,7 @@ private:
         }
         // staged 先写入中转 SRAM，再读出并填到 HBM 副本。
         counters_.rx_write += page_bytes;
-        enqueue(rx_port(), route, page, page_bytes, [this, route, page, background_fill, location] {
+        enqueue(rx_port(), route, page, page_bytes, [this, route, page, grouped, background_fill, location] {
             trace("rx_filled", route, page, page_bytes, 0, location);
             counters_.rx_read += page_bytes;
             enqueue(rx_port(), route, page, page_bytes, [this, route, page, background_fill, location] {
@@ -1056,7 +1158,7 @@ private:
                 enqueue_hbm(Direction::write, route, location.target_page, page_bytes,
                         [this, route, page] { publish(route, page); },
                         background_fill, location);
-            }, background_fill);
+            }, background_fill, {}, grouped);
         }, background_fill);
     }
 
@@ -1110,6 +1212,8 @@ private:
     std::uint64_t sequence_ = 0;
     std::uint64_t use_sequence_ = 0;
     std::uint64_t next_request_id_ = 1;
+    std::uint64_t next_read_group_ = 1;
+    ColdRead cold_read_ = ColdRead::first;
     std::uint64_t next_replica_generation_ = 1;
     std::uint64_t next_wait_order_ = 0;
     Address rx_used_ = 0;
@@ -1157,6 +1261,9 @@ void Memory::set_replica_evicted(ReplicaEvicted callback) { impl_->set_replica_e
 void Memory::set_resource_wakeup(std::function<void()> callback) { impl_->set_resource_wakeup(std::move(callback)); }
 void Memory::set_hbm_gpu_return_rate(double bytes_per_ns) { impl_->set_hbm_gpu_return_rate(bytes_per_ns); }
 void Memory::prepare_staged(Address page, Done ready) { impl_->prepare_staged(page, std::move(ready)); }
+void Memory::prepare_staged_pages(Address base, Address bytes, Done ready) {
+    impl_->prepare_staged_pages(base, bytes, std::move(ready));
+}
 Prefetch Memory::try_prefetch(Route route, Address page, Done ready) {
     return impl_->try_prefetch(route, page, std::move(ready));
 }

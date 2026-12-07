@@ -341,6 +341,12 @@ Config memory_config(const Hardware& hw, Address local, Address replicas, unsign
     config.rx_capacity = static_cast<Address>(credits) * page_bytes;
     config.sram_capacity = config.lhb_capacity + config.rx_capacity;
     config.device_credits = credits;
+    if (const char* value = std::getenv("V3_HBF_READ_MAX_KIB")) {
+        const std::string_view input(value);
+        require(!input.empty() && input.size() <= 3 && input.find_first_not_of("0123456789") == input.npos,
+                "V3_HBF_READ_MAX_KIB must be a multiple of 4 in [4, 128]");
+        config.hbf_read_max_bytes = std::stoul(value) * 1024;
+    }
     return config;
 }
 
