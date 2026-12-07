@@ -112,6 +112,30 @@ GpuL2Geometry a100_l2_geometry() {
     return geometry;
 }
 
+GpuL2SliceTiming l2_slices(GpuL2Geometry* geometry, bool standard_geometry = true) {
+    GpuL2SliceTiming timing;
+    if (const char* mapping = std::getenv("V3_L2_SLICE_MAPPING")) {
+        const std::string_view mode(mapping);
+        require(mode == "off" || (mode == "xor" && geometry), "Expected V3_L2_SLICE_MAPPING=off or xor with explicit L2");
+        if (geometry) geometry->a100_slices = mode == "xor";
+    } else if (standard_geometry && geometry && !geometry->address_map &&
+               !geometry->accelsim_a100 && !geometry->page_placement_seed) {
+        geometry->a100_slices = true;
+        timing.independent_return = true;
+    }
+    if (const char* window = std::getenv("V3_L2_SLICE_MERGE_NS")) {
+        std::size_t consumed = 0;
+        timing.cross_slice_merge_ns = std::stod(window, &consumed);
+        require(consumed == std::string_view(window).size(), "Invalid slice merge window in ns");
+    }
+    if (const char* queues = std::getenv("V3_L2_SLICE_RETURN")) {
+        const std::string_view mode(queues);
+        require(mode == "0" || mode == "1", "Expected V3_L2_SLICE_RETURN=0 or 1");
+        timing.independent_return = mode == "1";
+    }
+    return timing;
+}
+
 std::string_view replication_name(GpuL2Replication replication) {
     switch (replication) {
         case GpuL2Replication::both: return "both";
@@ -1198,8 +1222,10 @@ int layer(char** argv) {
     std::unique_ptr<SystemCDevice> device;
     if (route != Route::hbm) device = std::make_unique<SystemCDevice>();
     GpuReplaySupply supply(config, device.get(), route, p.a_bytes(), p.b_bytes(), {}, p.c_bytes());
+    auto geometry = a100_l2_geometry();
+    const auto slice_timing = l2_slices(&geometry);
     Cache cache(a100_l2_bytes, hp.l2_lookup, hp.l2_rate, supply, false, false, false,
-                a100_l2_geometry(), a100_l2_peer_hit_cycles * 1000 / hp.sm_mhz);
+                geometry, a100_l2_peer_hit_cycles * 1000 / hp.sm_mhz, false, slice_timing);
     LayerKv kv(supply, cache, slots, base, static_cast<unsigned>(slots.size()), p.m);
     unsigned expected_past = 0;
     std::cout << "phase,step," << node_header << '\n' << std::setprecision(13);
@@ -2080,8 +2106,9 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
         require(stream.eof() && !slot_partitions.empty(), "Invalid Attention slot partition file");
     }
     const auto peer_hit_ns = a100_l2_peer_hit_cycles * 1000 / hardware.sm_mhz;
+    const auto slice_timing = l2_slices(&geometry);
     Cache cache(a100_l2_bytes, hardware.l2_lookup, hardware.l2_rate, supply, service, false, service,
-                geometry, peer_hit_ns, l2_write_back);
+                geometry, peer_hit_ns, l2_write_back, slice_timing);
     QkvPrefetch prefetch(supply, prefetch_config, layer_routes, address_qkv, ceiling.b_bytes());
     std::vector<unsigned> slots;
     std::vector<bool> active_slot(kv_capacity);
@@ -2149,8 +2176,9 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     std::cout << "READY "
               << (attention_trace_mode ? 15 : attention_resident ? 14 : demand ? 10 :
                   service ? 9 : prefetch_enabled ? 6 : dispatch ? 5 :
-                  advanced ? 4 : calibrated_attention ? 3 : 2)
-              << std::endl;
+                  advanced ? 4 : calibrated_attention ? 3 : 2);
+    if (demand) std::cout << " 2";  // Demand-node schema includes wave geometry and async controls.
+    std::cout << std::endl;
 
     std::string command;
     while (std::cin >> command && command != "QUIT") {
@@ -2647,6 +2675,16 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                   << ",\n  \"hbm_l2_writeback_read_deferrals\": " << counts.hbm_l2_writeback_read_deferrals
                   << ",\n  \"peak_hbm_l2_writeback_in_flight_bytes\": " << counts.peak_hbm_l2_writeback_in_flight_bytes;
     }
+    if (geometry.a100_slices) {
+        resources << ",\n  \"gpu_l2_slice_mapping\": \"xor\""
+                  << ",\n  \"gpu_l2_slice_return\": " << (slice_timing.independent_return ? "true" : "false")
+                  << ",\n  \"gpu_l2_cross_slice_merge_ns\": ";
+        if (slice_timing.cross_slice_merge_ns) resources << *slice_timing.cross_slice_merge_ns;
+        else resources << "null";
+        resources << ",\n  \"gpu_l2_late_cross_slice_refills\": " << cache.late_cross_slice_refills()
+                  << ",\n  \"gpu_l2_peak_slice_return_bytes\": " << cache.peak_slice_return_bytes()
+                  << ",\n  \"gpu_l2_slice_return_wait_ns\": " << cache.slice_return_wait_ns();
+    }
     if (prefetch_enabled) {
         resources << ",\n  \"prefetch_issued\": " << counts.prefetch_issued
                   << ",\n  \"prefetch_ready\": " << counts.prefetch_ready
@@ -2699,6 +2737,7 @@ int attention_kernel(int argc, char** argv) {
     };
     auto local_end = 2 * o_base;
     std::optional<GpuL2Geometry> geometry = a100_l2_geometry();
+    bool standard_geometry = true;
     std::vector<int> partitions;
     bool partition_by_slot = false;
     auto timing = attention_trace::a100_timing(resident, entry_ns, sm_mhz, sm_warp_issue);
@@ -2706,6 +2745,7 @@ int attention_kernel(int argc, char** argv) {
     if (argc >= 9) {
         require(use_trace, "Captured Attention layout and dispatch require a trace");
         const std::string_view l2 = argv[6];
+        standard_geometry = l2 == "a100";
         if (l2 == "shared") {
             require(std::string_view(argv[7]) == "0", "Shared L2 has no configurable ways");
             geometry.reset();
@@ -2798,7 +2838,8 @@ int attention_kernel(int argc, char** argv) {
     config.hbm_local_bytes = config.hbm_capacity = local_end;
     GpuReplaySupply supply(config, nullptr, Route::hbm, 1, 1, {});
     const double remote_hit_ns = geometry && geometry->partitions == 2 ? a100_l2_peer_hit_cycles * 1000 / sm_mhz : 0;
-    Cache cache(a100_l2_bytes, 165, 5000, supply, true, true, true, geometry, remote_hit_ns);
+    const auto slice_timing = l2_slices(geometry ? &*geometry : nullptr, standard_geometry);
+    Cache cache(a100_l2_bytes, 165, 5000, supply, true, true, true, geometry, remote_hit_ns, false, slice_timing);
     const std::vector<unsigned> slots;
     LayerKv layer(supply, cache, slots, packed, 0, tokens);
     GpuCacheStats stats;
@@ -2839,7 +2880,11 @@ int attention_kernel(int argc, char** argv) {
     for (const char* object : attention_trace::names) output << ',' << object << "_hbm_read_bytes";
     if (local_l1) output << ",stack_l1_requests,stack_l1_hits,stack_l1_misses,stack_l1_bypass";
     output << ",l2_model,l2_capacity_bytes,key_phase_wait_cta_ns,value_phase_wait_cta_ns,"
-              "value_prepare_wait_cta_ns,l2_replication,post_pv_wait_cta_ns\n";
+              "value_prepare_wait_cta_ns,l2_replication,post_pv_wait_cta_ns";
+    if (geometry && geometry->a100_slices)
+        output << ",l2_slice_mapping,l2_slice_merge_ns,l2_slice_return,late_cross_slice_refills,"
+                  "peak_slice_return_bytes,slice_return_wait_ns";
+    output << '\n';
     output << std::setprecision(15) << tokens << ',' << demand_source << ',' << stats.request_sectors << ','
            << stats.lookup_miss_sectors << ',' << stats.merged << ',' << stats.new_hbm_sectors << ','
            << bus.hbm_local_read << ',' << bus.hbm_local_write << ','
@@ -2855,6 +2900,12 @@ int attention_kernel(int argc, char** argv) {
     else output << ",,,";
     output << ',' << (geometry && geometry->partitions == 2 ? replication_name(geometry->replication) : "n/a") << ',';
     if (program) output << observed.post_pv_wait_ns;
+    if (geometry && geometry->a100_slices) {
+        output << ",xor,";
+        if (slice_timing.cross_slice_merge_ns) output << *slice_timing.cross_slice_merge_ns;
+        output << ',' << slice_timing.independent_return << ',' << cache.late_cross_slice_refills()
+               << ',' << cache.peak_slice_return_bytes() << ',' << cache.slice_return_wait_ns();
+    }
     output << '\n';
     require(bool(output.flush()), "Could not flush Attention counters");
     return 0;
@@ -2919,8 +2970,10 @@ int sc_main(int argc, char** argv) {
         std::unique_ptr<SystemCDevice> device;
         if (route != Route::hbm) device = std::make_unique<SystemCDevice>();
         GpuReplaySupply supply(config, device.get(), route, layout.a_bytes(), layout.b_bytes(), {}, layout.c_bytes());
+        auto geometry = a100_l2_geometry();
+        const auto slice_timing = l2_slices(&geometry);
         Cache cache(a100_l2_bytes, hw.l2_lookup, hw.l2_rate, supply, demand, false, true,
-                    a100_l2_geometry(), a100_l2_peer_hit_cycles * 1000 / hw.sm_mhz);
+                    geometry, a100_l2_peer_hit_cycles * 1000 / hw.sm_mhz, false, slice_timing);
         Replay replay(layout, hw, supply, cache, &trace);
         if (state == "warm") {
             if (route == Route::staged) {

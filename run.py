@@ -4,7 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import module_from_spec, spec_from_file_location
 import json
-from math import prod
+from math import isfinite, prod
 import os
 from pathlib import Path
 import subprocess
@@ -12,21 +12,28 @@ import sys
 from statistics import median
 from time import perf_counter
 
+from worker_identity import ROOT, check_worker, configured_path, results_root
 
-ROOT = Path(__file__).resolve().parent
-dependency_root = ROOT.parent
-if not (dependency_root / "v3-chain-optimization-20261203").is_dir():
-    dependency_root = Path("/home/ms-admin/workspace1/yiming")
-CHAIN = Path(os.environ.get("V3_DEPENDENCY_ROOT", dependency_root)).resolve() / "v3-chain-optimization-20261203"
+dependency_root = configured_path("V3_DEPENDENCY_ROOT", ROOT.parent)
+CHAIN = configured_path("HBF_CHAIN_ROOT", dependency_root / "v3-chain-optimization-20261203")
+BUILD = configured_path("HBF_BUILD_DIR", ROOT / "build")
+if not (CHAIN / "run.py").is_file() or not (CHAIN / "gpu_simulator/longbench/model_session.py").is_file():
+    raise SystemExit(f"v3 replay baseline missing at {CHAIN}. Set HBF_CHAIN_ROOT to the matching v3 baseline.")
 sys.path.insert(0, str(CHAIN))
 from gpu_simulator.longbench.model_session import CapturedHBMPlan, NativeModel
 from gpu_simulator.longbench.model import GEMMS, HW, sm_slots, tile_from_symbol
+from gpu_simulator.references import resolve_results_path
 
 # Load the archived benchmark runner under a distinct name to also support
 # execution as a module by the local reporting scripts.
 spec = spec_from_file_location("archived_replay", CHAIN / "run.py")
 archive = module_from_spec(spec)
 spec.loader.exec_module(archive)
+archive.RESULTS = results_root()
+archive.CAPTURE = configured_path("HBF_CAPTURE_DIR", archive.RESULTS / "qwen3-v3-operator-optimization-20261201/config")
+archive.PILOT = configured_path("HBF_READ_ACCURACY_ROOT", dependency_root / "v3-read-accuracy-20261203")
+archive.VERIFICATION = configured_path("HBF_VERIFICATION_ROOT", dependency_root / "hbf-cosim-v3-latest/verification")
+archive.REFERENCE = archive.VERIFICATION / "accuracy-optimization/gpu"
 
 
 class ProjectionPlan(CapturedHBMPlan):
@@ -109,6 +116,11 @@ def write_decode_return_profile(output, length, hbm_gbps, roles):
 
 
 def replay(out, mode, length, layer):
+    target = "hbf_qkv_replay" if layer is None else "hbf_qkv_prefill_probe"
+    if os.getenv("V3_TAG_PROBE"):
+        target = "hbf_qkv_tag_probe"
+    executable = BUILD / target
+    identity = check_worker(executable, CHAIN)
     original = CHAIN / f"runs/wave-weights/{length}/wave-weights"
     config = archive.load(original / "read.json")
     all_qkv = mode in ("coverage", "coverage-profile")
@@ -117,15 +129,18 @@ def replay(out, mode, length, layer):
     if mode == "attention-trace":
         template = archive.RESULTS / "qwen3-attention-l2-midshapes-20261201/demand/4096/template.bin"
         config["attention_replay"] = {"trace": {"layers": [1], "files": [str(template)], "local_l1": True}}
+    trace = config.get("attention_replay", {}).get("trace")
+    if trace is not None:
+        trace["files"] = [str(resolve_results_path(path, original)) for path in trace["files"]]
     read = out / "read.json"
     read.write_text(json.dumps(config, indent=2) + "\n")
     plan_type = SplitKPlan if mode == "split-k" else ProjectionPlan
     plan = plan_type(archive.CAPTURE / "captured.json", read_options=read, serve_requests=True,
                      all_prefill_qkv=all_qkv, last_layer=layer)
-    target = "hbf_qkv_replay" if layer is None else "hbf_qkv_prefill_probe"
-    if os.getenv("V3_TAG_PROBE"):
-        target = "hbf_qkv_tag_probe"
-    executable = ROOT / "build" / target
+    (out / "inputs.json").write_text(json.dumps(dict(
+        worker=str(executable), worker_sha256=identity["worker_sha256"], chain=str(CHAIN),
+        results=str(archive.RESULTS), capture=str(archive.CAPTURE), verification=str(archive.VERIFICATION),
+    ), indent=2) + "\n")
     worker = NativeModel(executable, plan, out, max_prefill=length, kv_slots=40961, placement=(),
                          route="hbm", lhb_pages=24576, replica_pages=24576, timeout=7200)
     timings = []
@@ -170,14 +185,16 @@ def replay(out, mode, length, layer):
                       sim_hbm_read_bytes=sum(int(r["hbm_local_read"]) for r in rows),
                       sim_hbm_write_bytes=sum(int(r["hbm_local_write"]) for r in rows))
     override_hbm = os.getenv("V3_HBM_CHANNEL_GROUPS") or os.getenv("V3_HBM_TOPOLOGY")
-    if not override_hbm and not os.getenv("V3_GPU_L2_WRITE_BACK") and mode in ("control", "split-k", "read-profile"):
+    archived_l2 = os.getenv("V3_L2_SLICE_MAPPING") == "off" and not os.getenv("V3_GPU_L2_WRITE_BACK")
+    if not override_hbm and archived_l2 and mode in ("control", "split-k", "read-profile"):
         assert [r for r in ledger if r["phase"] == "prefill"] == historical[:timings[0]["nodes"]]
         if layer is None and mode == "control":
             assert ledger == historical
     (out / "result.json").write_text(json.dumps(dict(mode=mode, sim_only_s=engine_seconds, steps=timings), indent=2) + "\n")
 
 
-def launch(output, mode, length, layer, profile_roles, tag_probe, tag_hint, hbm_groups, hbm_topology, l2_write_back):
+def launch(output, mode, length, layer, profile_roles, tag_probe, tag_hint, hbm_groups, hbm_topology, l2_write_back,
+           slice_settings):
     out = output / str(length) / mode
     out.mkdir(parents=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("V3_") or k == "V3_DEPENDENCY_ROOT"}
@@ -196,6 +213,9 @@ def launch(output, mode, length, layer, profile_roles, tag_probe, tag_hint, hbm_
         env["V3_L2_TAG_LOOKUP_HINT"] = "1"
     if l2_write_back:
         env["V3_GPU_L2_WRITE_BACK"] = "1"
+    if slice_settings:
+        env.update(slice_settings)
+        (out / "l2_slices.json").write_text(json.dumps(slice_settings, indent=2) + "\n")
     if length == 2048:
         env["V3_ATTENTION_SLOT_PARTITIONS"] = str(archive.PILOT / "runs/attention/first-wave-partitions.txt")
     if mode in ("coverage", "coverage-profile"):
@@ -225,6 +245,15 @@ def main():
     parser.add_argument("--tag-probe", action="store_true")
     parser.add_argument("--tag-hint", action="store_true")
     parser.add_argument("--l2-write-back", action="store_true", help="Store in L2 and send dirty sectors to HBM on eviction")
+    slice_mapping = parser.add_mutually_exclusive_group()
+    slice_mapping.add_argument("--l2-slices", action="store_true",
+                               help="Use the slice tag mapping with a shared return port")
+    slice_mapping.add_argument("--no-l2-slices", action="store_true",
+                               help="Restore the archived two-partition L2 mapping and shared return")
+    parser.add_argument("--l2-slice-merge-ns", type=float, metavar="NS",
+                        help="Cross-slice HBM miss merge window in ns")
+    parser.add_argument("--l2-slice-return", action="store_true",
+                        help="Use independent slice return with an explicit slice mapping")
     hbm = parser.add_mutually_exclusive_group()
     hbm.add_argument("--hbm-groups", nargs=4, metavar=("GROUPS", "STRIPE_B", "RTW_NS", "WTR_NS"),
                      help="Use experimental HBM channel-group queues and turnaround delays")
@@ -239,12 +268,32 @@ def main():
         parser.error("The 4K attention A/B covers a prefix through layer 1")
     if args.tag_hint and not args.tag_probe:
         parser.error("Use --tag-probe to select the experimental tag lookup worker")
+    window = args.l2_slice_merge_ns
+    if (window is not None or args.l2_slice_return) and args.no_l2_slices:
+        parser.error("Slice timing options require slice mapping")
+    if window is not None and (not isfinite(window) or window < 0):
+        parser.error("Slice merge window must be finite and nonnegative")
+    slice_settings = {}
+    if args.l2_slices:
+        slice_settings["V3_L2_SLICE_MAPPING"] = "xor"
+    elif args.no_l2_slices:
+        slice_settings["V3_L2_SLICE_MAPPING"] = "off"
+    if window is not None:
+        slice_settings["V3_L2_SLICE_MERGE_NS"] = str(window)
+    if args.l2_slice_return:
+        slice_settings["V3_L2_SLICE_RETURN"] = "1"
+    target = ("hbf_qkv_tag_probe" if args.tag_probe else
+              "hbf_qkv_prefill_probe" if args.last_layer is not None else "hbf_qkv_replay")
+    try:
+        check_worker(BUILD / target, CHAIN)
+    except RuntimeError as error:
+        parser.exit(1, f"{error}\n")
     args.output.mkdir(parents=True)
     jobs = [(mode, length) for mode in args.modes for length in args.length]
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         workers = [pool.submit(launch, args.output.resolve(), mode, length, args.last_layer,
                                args.profile_roles, args.tag_probe, args.tag_hint, args.hbm_groups,
-                               args.hbm_topology, args.l2_write_back)
+                               args.hbm_topology, args.l2_write_back, slice_settings)
                    for mode, length in jobs]
         for worker in workers:
             worker.result()

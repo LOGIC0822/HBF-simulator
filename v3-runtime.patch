@@ -1,0 +1,108 @@
+--- a/gpu_simulator/references.py
++++ b/gpu_simulator/references.py
+@@ -1,17 +1,27 @@
+ """Paths to the frozen GPU inputs and helpers for replay output."""
+ import csv
+ import json
++import os
+ from pathlib import Path
+ import subprocess
+ 
+-WORKSPACE = Path("/home/ms-admin/workspace/xinhaozhao/ali")
+-RESULTS = WORKSPACE / "results"
++DEFAULT_WORKSPACE = Path("/home/ms-admin/workspace/xinhaozhao/ali")
++WORKSPACE = Path(os.environ.get("HBF_WORKSPACE_ROOT", DEFAULT_WORKSPACE)).expanduser().resolve()
++RESULTS = Path(os.environ.get("HBF_RESULTS_ROOT", WORKSPACE / "results")).expanduser().resolve()
+ R02 = RESULTS / "r02_whitebox_v2_1-20261126"
+ ONLINE = RESULTS / "hbf-cosim-v2-longbench-hbm-20261127"
+ EVIDENCE_ROOT = ONLINE / "evidence"
+ BENCHMARK = EVIDENCE_ROOT / "qwen3-longbench-whitebox-20261127"
+ PREV = EVIDENCE_ROOT / "qwen3-all-op-dag-e2e-20261126"
+ SOFT = EVIDENCE_ROOT / "qwen3-prefill-softmax-fidelity-20261126"
++
++
++def resolve_results_path(path, directory):
++    path = directory / path
++    legacy_root = DEFAULT_WORKSPACE / "results"
++    if not path.is_relative_to(RESULTS) and path.is_relative_to(legacy_root):
++        path = RESULTS / path.relative_to(legacy_root)
++    return path.resolve()
+ 
+ 
+ def load(path):
+--- a/gpu_simulator/longbench/read_options.py
++++ b/gpu_simulator/longbench/read_options.py
+@@ -2,6 +2,8 @@
+ 
+ from math import isfinite
+ from pathlib import Path
++
++from ..references import resolve_results_path
+ 
+ 
+ PORTS = {"hbm", "lhb", "rx", "hbf_return", "gpu_return"}
+@@ -118,9 +120,9 @@
+                            for path in paths)):
+                 raise ValueError("Invalid Attention demand files")
+             directory = Path(base_dir) if base_dir is not None else Path.cwd()
+-            self.trace_files = tuple((directory / path).resolve() for path in paths)
++            self.trace_files = tuple(resolve_results_path(path, directory) for path in paths)
+             if len(set(self.trace_files)) != len(self.trace_files) or any(not p.is_file() for p in self.trace_files):
+-                raise ValueError("Attention demand files must exist and be unique")
++                raise ValueError(f"Attention demand files must exist and be unique: {self.trace_files}")
+         self.gemm_replay = {
+             role: gemm_tile_options(data.get(option, {}), layers, role)
+             for role, option in (("gate_up", "gate_up_replay"), ("oproj", "oproj_replay"), ("down", "down_replay"))
+--- a/gpu_simulator/longbench/model_session.py
++++ b/gpu_simulator/longbench/model_session.py
+@@ -606,8 +606,11 @@
+                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
+                 text=True, bufsize=1,
+             )
+-            if self.exchange(config) != ["READY", version]:
+-                raise RuntimeError("Hybrid model worker protocol mismatch. Rebuild hbf_qkv_replay")
++            expected = ["READY", version, "2"] if self.demand else ["READY", version]
++            reply = self.exchange(config)
++            if reply != expected:
++                raise RuntimeError(f"Hybrid worker protocol mismatch: expected {expected}, got {reply}. "
++                                   "Build the worker from the matching v3 runtime.")
+         except BaseException:
+             self.close()
+             raise
+--- a/gpu_simulator/longbench/run_qkv.py
++++ b/gpu_simulator/longbench/run_qkv.py
+@@ -13,7 +13,7 @@
+ from elftools.elf.elffile import ELFFile
+ 
+ from ..gemm.run_hybrid import NATIVE, SDK, SYSTEMC
+-from ..references import BENCHMARK, RESULTS, load, save, save_csv
++from ..references import BENCHMARK, RESULTS, load, resolve_results_path, save, save_csv
+ from .model import GEMMS, HW, sm_slots, tile_from_symbol
+ 
+ 
+@@ -50,12 +50,12 @@
+ @lru_cache(maxsize=16)
+ def qkv_instruction_evidence(symbol):
+     spec = load(ARCHIVE / "ir/instruction_index.json")[symbol]
+-    module = ARCHIVE / spec["module"]
++    module = resolve_results_path(spec["module"], ARCHIVE)
+     with module.open("rb") as elf:
+         text = ELFFile(elf).get_section_by_name(".text." + symbol).data()
+     if hashlib.sha256(text).hexdigest() != spec["text_sha256"]:
+         raise ValueError("Captured QKV machine code changed")
+-    sass = Path(spec["raw_sass"])
++    sass = resolve_results_path(spec["raw_sass"], ARCHIVE)
+     instructions = sass.read_text()
+     for mnemonic in ("SR_CTAID.X", "SR_CTAID.Y", "SR_CTAID.Z", "LDGSTS", "LDGDEPBAR", "DEPBAR.LE", "HMMA", "STG"):
+         if mnemonic not in instructions:
+@@ -78,8 +78,8 @@
+     if x != ceil(n / tn) or y != ceil(tokens / tm):
+         raise ValueError("Captured QKV grid is inconsistent with the tile and matrix sizes")
+     spec = qkv_instruction_evidence(symbol)
+-    module = ARCHIVE / spec["module"]
+-    sass = Path(spec["raw_sass"])
++    module = resolve_results_path(spec["module"], ARCHIVE)
++    sass = resolve_results_path(spec["raw_sass"], ARCHIVE)
+ 
+     return {
+         "m": tokens, "n": n, "k": k, "tile": [tm, tn, tk], "stages": stages,

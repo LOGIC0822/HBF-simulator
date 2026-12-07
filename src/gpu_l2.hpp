@@ -22,20 +22,33 @@ struct GpuCacheStats {
     Address remote_hit_sectors = 0;
 };
 
+struct GpuL2SliceTiming {
+    std::optional<double> cross_slice_merge_ns{};
+    bool independent_return = false;
+};
+
 class GpuL2 {
 public:
     GpuL2(Address capacity, double lookup_ns, double bytes_per_ns, GpuReplaySupply& supply,
           bool write_allocate = false, bool compact_local = false, bool count_sectors = false,
-          std::optional<GpuL2Geometry> geometry = {}, double remote_hit_ns = 0, bool write_back = false)
+          std::optional<GpuL2Geometry> geometry = {}, double remote_hit_ns = 0, bool write_back = false,
+          GpuL2SliceTiming slice_timing = {})
         : capacity_(capacity), lookup_ns_(lookup_ns), bytes_per_ns_(bytes_per_ns), remote_hit_ns_(remote_hit_ns),
           supply(supply),
-          compact_local_(!geometry && compact_local && capacity >= page_bytes), count_sectors_(count_sectors) {
+          compact_local_(!geometry && compact_local && capacity >= page_bytes), count_sectors_(count_sectors),
+          slice_timing_(slice_timing) {
         if (!capacity || !std::isfinite(lookup_ns) || lookup_ns < 0 ||
             !std::isfinite(bytes_per_ns) || bytes_per_ns <= 0 || !std::isfinite(remote_hit_ns) ||
             remote_hit_ns < 0 || (remote_hit_ns && (!geometry || geometry->partitions != 2))) {
             throw std::invalid_argument("Invalid GPU L2 resources");
         }
         if (geometry) tags_.emplace(capacity, *geometry);
+        if ((slice_timing_.independent_return || slice_timing_.cross_slice_merge_ns) &&
+            (!geometry || !geometry->a100_slices))
+            throw std::invalid_argument("Slice timing requires explicit A100 slice mapping");
+        if (slice_timing_.cross_slice_merge_ns &&
+            (!std::isfinite(*slice_timing_.cross_slice_merge_ns) || *slice_timing_.cross_slice_merge_ns < 0))
+            throw std::invalid_argument("Invalid L2 cross-slice merge window");
         if (write_back && (!write_allocate || compact_local_ || capacity < sector_bytes))
             throw std::invalid_argument("GPU L2 writeback requires sector storage and write allocation");
         supply.set_replica_evicted([this](ReplicaLocation location) { invalidate(location.generation); });
@@ -62,6 +75,12 @@ public:
     Address resident_bytes() const { return occupancy; }
     Address capacity_bytes() const { return capacity_; }
     Address evicted_sectors() const { return evicted_sectors_; }
+    Address late_cross_slice_refills() const { return late_cross_slice_refills_; }
+    Address peak_slice_return_bytes() const {
+        return std::max_element(slice_returns_.begin(), slice_returns_.end(),
+                                [](const auto& a, const auto& b) { return a.bytes < b.bytes; })->bytes;
+    }
+    double slice_return_wait_ns() const { return slice_return_wait_ns_; }
     Address stored_bytes() const { return stored_bytes_; }
     Address dirty_sectors() const { return dirty_sectors_; }
     void set_replication(GpuL2Replication replication) {
@@ -177,11 +196,16 @@ private:
         std::vector<Key> sectors;
         std::vector<gpu_replay::Supply::Event> consumers;
         int replica_partition = -1;
+        int ingress_partition = -1;
+        double lookup_ns = 0;
     };
     struct Pending {
         Fill* operation;
         Mask mask;
     };
+    static constexpr unsigned slice_count = 2 * GpuL2Tags::slices_per_partition;
+    struct SlicePort { double free_ns = 0; Address bytes = 0; };
+    using ReturnBytes = std::vector<std::pair<unsigned, Address>>;
     using Recency = std::pmr::list<Key>;
 
     struct Sector {
@@ -374,13 +398,16 @@ private:
         return fragments.back();
     }
 
-    static void add_fragments(std::deque<Fill>& fragments, Key key, Sector& sector, Mask missing) {
+    static void add_fragments(std::deque<Fill>& fragments, Key key, Sector& sector, Mask missing,
+                              int requester, double now) {
         while (missing) {
             const unsigned begin = __builtin_ctz(missing);
             const Mask remaining = missing >> begin;
             const auto length = remaining == ~Mask{0} ? sector_bytes : __builtin_ctz(~remaining);
             const auto address = key.base + begin;
             auto& fill = append_fragment(fragments, key.route, address, length);
+            fill.ingress_partition = requester;
+            fill.lookup_ns = now;
             const Mask mask = bits(begin, length);
             if (!sector.pending.empty() && sector.pending.back().operation == &fill) {
                 sector.pending.back().mask |= mask;
@@ -408,7 +435,27 @@ private:
         };
     }
 
-    void return_after(double now, double remote_ready, Address bytes, const gpu_replay::Supply::Event& ready) {
+    void return_after(double now, double remote_ready, Address bytes, const ReturnBytes& by_slice,
+                      const gpu_replay::Supply::Event& ready) {
+        if (!by_slice.empty()) {
+            if (remote_ready > now) {
+                supply.schedule(remote_ready, [this, bytes, by_slice, ready](double at) {
+                    return_after(at, at, bytes, by_slice, ready);
+                });
+                return;
+            }
+            double finish = now;
+            for (const auto& [slice, count] : by_slice) {
+                auto& port = slice_returns_[slice];
+                const auto start = std::max(port.free_ns, now);
+                slice_return_wait_ns_ += start - now;
+                port.bytes += count;
+                port.free_ns = start + count * (slice_count / bytes_per_ns_);
+                finish = std::max(finish, port.free_ns);
+            }
+            supply.schedule(finish, ready);
+            return;
+        }
         if (remote_ready <= now) {
             supply.schedule(service(now, bytes), ready);
             return;
@@ -424,6 +471,17 @@ private:
         std::shared_ptr<std::deque<Fill>> fragments;
         std::unordered_set<Fill*> dependencies;
         bool needs_remote = false;
+        ReturnBytes by_slice;
+        const auto account_return = [&](Address address, int provider, Mask mask) {
+            if (!slice_timing_.independent_return || !mask) return;
+            const auto slice = tags_->slice(address, provider);
+            const auto bytes = static_cast<Address>(__builtin_popcount(mask)) * copies;
+            auto found = std::find_if(by_slice.begin(), by_slice.end(), [slice](const auto& item) {
+                return item.first == slice;
+            });
+            if (found == by_slice.end()) by_slice.emplace_back(slice, bytes);
+            else found->second += bytes;
+        };
         visit_access(access, [&](Key key, Mask wanted) {
             auto& sector = entry(key);
             const Mask hit = wanted & sector.valid;
@@ -436,27 +494,43 @@ private:
                 total.hit += bytes;
                 if (weight) total.weight_hit += bytes;
                 if (tags_) {
-                    if (tags_->hit(key.route, key.base, hit, requester, replicate, tag_eviction())) {
+                    const bool remote = tags_->hit(key.route, key.base, hit, requester, replicate, tag_eviction());
+                    if (remote) {
                         needs_remote = true;
                         if (count_sectors_) total.remote_hit_sectors += copies;
+                    }
+                    if (slice_timing_.independent_return) {
+                        const auto local = tags_->slice(key.base, requester) / GpuL2Tags::slices_per_partition;
+                        account_return(key.base, remote ? int(1 - local) : int(local), hit);
                     }
                 } else lru.splice(lru.begin(), lru, sector.position);
                 wanted &= ~hit;
             }
+            // Both ingress partitions can still use an early in-flight
+            // fill. A late join is an optional sensitivity, for HBM reads.
+            bool late_join = false;
+            account_return(key.base, -1, wanted);
             for (const auto& pending : sector.pending) {
                 const Mask joined = wanted & pending.mask;
                 if (!joined) continue;
+                if (slice_timing_.cross_slice_merge_ns && key.route == Route::hbm &&
+                    now - pending.operation->lookup_ns > *slice_timing_.cross_slice_merge_ns &&
+                    tags_->slice(key.base, requester) != tags_->slice(key.base, pending.operation->ingress_partition)) {
+                    late_join = true;
+                    continue;
+                }
                 total.merged += static_cast<Address>(__builtin_popcount(joined)) * copies;
                 dependencies.insert(pending.operation);
                 wanted &= ~joined;
             }
             if (!wanted) return;
+            if (late_join) ++late_cross_slice_refills_;
             if (!fragments) fragments = std::make_shared<std::deque<Fill>>();
             const auto bytes = static_cast<Address>(__builtin_popcount(wanted));
             total.misses += bytes;
             total.merged += bytes * (copies - 1);
             if (count_sectors_ && key.route == Route::hbm) ++total.new_hbm_sectors;
-            add_fragments(*fragments, key, sector, wanted);
+            add_fragments(*fragments, key, sector, wanted, requester, now);
         }, [&](Address base) {
             constexpr auto sectors = page_bytes / sector_bytes;
             if (auto found = blocks.find(base); found != blocks.end()) {
@@ -491,12 +565,13 @@ private:
         const auto bytes = access.bytes() * copies;
         const auto remote_ready = now + (needs_remote ? remote_hit_ns_ : 0);
         if (dependencies.empty() && !fragments) {
-            return_after(now, remote_ready, bytes, ready);
+            return_after(now, remote_ready, bytes, by_slice, ready);
             return;
         }
         auto remaining = std::make_shared<std::size_t>(dependencies.size() + (fragments ? fragments->size() : 0));
-        const auto consume = [this, remaining, bytes, remote_ready, ready = std::move(ready)](double at) {
-            if (--*remaining == 0) return_after(at, remote_ready, bytes, ready);
+        const auto consume = [this, remaining, bytes, remote_ready, by_slice = std::move(by_slice),
+                              ready = std::move(ready)](double at) {
+            if (--*remaining == 0) return_after(at, remote_ready, bytes, by_slice, ready);
         };
         for (auto* dependency : dependencies) dependency->consumers.push_back(consume);
         if (!fragments) return;
@@ -647,7 +722,11 @@ private:
     GpuReplaySupply& supply;
     bool compact_local_;
     bool count_sectors_;
+    GpuL2SliceTiming slice_timing_;
     std::optional<GpuL2Tags> tags_;
+    std::array<SlicePort, slice_count> slice_returns_{};
+    Address late_cross_slice_refills_ = 0;
+    double slice_return_wait_ns_ = 0;
     Address evicted_sectors_ = 0;
     Address stored_bytes_ = 0, dirty_sectors_ = 0;
     // Cache nodes and pending masks are recycled within the single-threaded replay.

@@ -8,7 +8,8 @@
 |---|---|
 | `src/` | C++ 回放、HBM/L2 模型和 CUDA 读带宽探针 |
 | `src/writeback/` | HBF 通用页写回接口说明、独立写回基准 |
-| `build.sh`、`run.py` | 编译回放程序和运行实验 |
+| `run_v3.sh`、`prepare_v3.sh`、`v3-runtime.patch` | 准备运行副本，统一配置编译、离线回放和 SGLang 接入 |
+| `build.sh`、`run.py` | 编译回放程序和运行离线实验 |
 | `a100-prefetch/timings.csv` | `coverage-profile` 读取的 A100 校准样本 |
 | `capture_4k.sh`、`score_*.py` | 采集和比较 4K 硬件计数及时间线 |
 | `build/`、`runs/` | 本地编译产物和新回放结果 |
@@ -21,7 +22,7 @@
 
 | 本地位置 | 所需内容 |
 |---|---|
-| `../v3-chain-optimization-20261203/` | `native/`、`gpu_simulator/`、`run.py`，以及 `runs/wave-weights/{2048,4096}/wave-weights/` 下的 `read.json` 和 `model_nodes.csv` |
+| `../v3-chain-optimization-20261203/` | `native/`、`gpu_simulator/`、`run.py`、`evaluate.py`、`measurements.py`，以及 `runs/wave-weights/{2048,4096}/wave-weights/` 下的 `read.json` 和 `model_nodes.csv` |
 | `../v3-read-accuracy-20261203/runs/attention/` | 2K 回放的 `first-wave-partitions.txt` |
 | `../hbf-cosim-v3-latest/verification/` | `oproj-diagnosis/config/prompt-{2048,4096}.json` 和 `accuracy-optimization/gpu/` 下的原请求记录 |
 
@@ -33,23 +34,49 @@
 | `results/qwen3-attention-physical-l2-20261130/deps/systemc-install/` | `include/systemc` 和 `lib/libsystemc.so` |
 | `sim_out_partner_hbf_systemc_0.2.0_linux_x86_64_sc234_20260830/` | 从授权渠道取得的 SDK，构建时链接 `lib/libssn_hbf.a` |
 | `results/hbf-cosim-v2-longbench-hbm-20261127/evidence/` | v3 基线引用的预测参数、权重布局等输入 |
+| `results/qwen3-longbench-whitebox-20261127/` | `ir/instruction_index.json` 及其引用的 QKV cubin 和 SASS 文件 |
 | `results/qwen3-attention-trace-driven-20261130/demand/2048/template.bin` | 2K 注意力访存轨迹 |
 
 SDK、模型权重和完整采集文件留在本地工作区。仓库随附的 `timings.csv` 只含读带宽探针的数值。可以用 `SYSTEMC_ROOT` 和 `HBF_SDK_ROOT` 指定本机的安装路径。
+
+### 源码与运行目录分开存放
+
+`prepare_v3.sh` 接收归档基线和新运行目录两个路径。它把 Python 配套代码和 C++ 头文件复制到运行目录并应用本仓库的协议补丁，已有回放数据通过链接引用归档位置。`build.sh` 读取此仓库的 `src/`，编译时记录源码、配套头文件、Python 协议和链接依赖的 SHA-256。离线回放与 SGLang 在启动前核对 worker 及其清单。需求回放握手另校验节点协议版本。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `HBF_CHAIN_ROOT` | 由 `prepare_v3.sh` 生成的配套 v3 运行副本。 |
+| `HBF_BUILD_DIR` | worker 的构建和查找目录，默认是此仓库的 `build/`。 |
+| `HBF_WORKSPACE_ROOT`、`HBF_RESULTS_ROOT` | 工作区和实验结果根目录。后者默认是工作区的 `results/`，GPU 标定、指令证据和归档读配置中的 Attention 轨迹也从这里查找。 |
+| `HBF_SDK_ROOT`、`HBF_SYSTEMC_ROOT` | 合作方 SDK 和 SystemC 安装目录。SystemC 也接受 `SYSTEMC_ROOT`。 |
+| `HBF_CAPTURE_DIR`、`HBF_READ_ACCURACY_ROOT`、`HBF_VERIFICATION_ROOT` | 前向捕获、2K Attention 分区记录、原请求和参考数据。 |
+
+在本工作区，从本仓库调用 `bash run_v3.sh prepare [ARCHIVED_CHAIN]` 准备配套运行副本，然后调用 `bash run_v3.sh smoke`。原工作区入口 `hbf-cosim-v3/artifacts/hbf-replay/run.sh` 也转发到同一脚本。`build`、`replay` 和 `sglang` 子命令共用配置。`docker OUTPUT [SGLang 参数]` 挂载配置中的 worker、依赖和输入，以已有镜像运行 CPU 联调。
 
 ## 编译和运行
 
 进入本项目目录，先用 2K 输入验证第 0 层。每次运行都生成一个新的输出目录。
 
 ```bash
-bash build.sh --probe
-out="runs/coverage-profile-smoke-$(date +%s%N)"
-python3 -B run.py "$out" --length 2048 --modes coverage-profile --last-layer 0
+bash run_v3.sh smoke
 ```
 
-结果位于 `$out/2048/coverage-profile/`。先看 `result.json` 里的模拟耗时和 HBM 读写量，逐算子结果在 `model_nodes.csv`，进程用时和内存记录在 `process.time`。
+脚本打印回放输出路径，结果位于其下的 `2048/coverage-profile/`。先看 `result.json` 里的模拟耗时和 HBM 读写量，逐算子结果在 `model_nodes.csv`，进程用时和内存记录在 `process.time`。用 `bash run_v3.sh score-prefix OUTPUT --length 2048 --case 2048 coverage-profile DIRECTORY` 生成与 A100 配对的误差表，`DIRECTORY` 指向这次回放结果。
 
 L2 回放在宿主机上按 128 B 行索引扇区，并通过每个 L2 对象的内存池复用存储。回放仍分别处理各扇区的命中、缺失和填充。构建时编译器能找到 `libtcmalloc_minimal.so.4` 就默认链接 TCMalloc，找不到时使用系统分配器。可显式设置 `TCMALLOC_LIB` 指定库路径，或设为 `TCMALLOC_LIB=` 以复现系统分配器对照。L2 跨行合并、局部写入和逐出的回归测试用 `bash build.sh --test-l2` 和 `build/test_l2_storage` 运行。
+
+## GPU L2 Slice 默认配置与对照
+
+标准 A100 worker 默认使用 Slice 映射和分片读返回。每分区 40 个 slice，每片 256 组，L2 共 40 MiB。地址使用 256 B 条带和高位 XOR 组索引，保留已有 home 分区、替换策略和按地址的在途合并。固定跨片合并窗口通过专门开关配置。映射使用仿真地址。
+
+| 离线参数 | Docker 或原生 worker 环境变量 | 作用 |
+| --- | --- | --- |
+| `--no-l2-slices` | `V3_L2_SLICE_MAPPING=off` | 复跑原双分区组映射与共享返回基线。 |
+| `--l2-slices` | `V3_L2_SLICE_MAPPING=xor` | 显式选择 Slice 映射，使用共享返回。 |
+| `--l2-slice-merge-ns NS` | `V3_L2_SLICE_MERGE_NS=NS` | 对 HBM 读，跨入口 slice 且晚于窗口的缺失可以发起自己的填充。同入口 slice 的在途合并沿用原规则。 |
+| `--l2-slice-return` | `V3_L2_SLICE_RETURN=1` | 在显式选择映射时启用 80 个独立返回口，使用与标准默认相同的均分预算。 |
+
+两个时序选项都要求启用 Slice 映射。标准 `attention-kernel` 使用同一默认值，显式自定义 L2 几何或组映射时采用对应对照配置。worker 的 `memory_usage.json` 记录实际是否分片返回、合并窗口和排队计数，单内核入口把这些字段写入 CSV。
 
 ## HBM 通道组对照
 
@@ -71,11 +98,11 @@ L2 回放在宿主机上按 128 B 行索引扇区，并通过每个 L2 对象的
 示例以本机工作区为准。`read.json` 的 1,766 GB/s 来自 A100 80 GB PCIe 的 256 MiB 连续读探针。控制器将这项总带宽预算等分给伪通道。实际回放速率取决于地址分布、排队、方向切换以及 GPU 返回端口。示例中的地址映射、命令间隔、切换时序和仲裁参数用于模拟实验，尚未通过 A100 物理通道验证。队列深度限制控制器内部的准入计数，上游等待区可以继续接收请求。
 
 ```bash
-bash build.sh --probe
-out="runs/hbm-topology-$(date +%s%N)"
+bash run_v3.sh build --probe
+out="$(cd .. && pwd)/results/hbm-topology-$(date +%s%N)"
 mkdir -p "$out"
 printf '%s\n' '40 256 64 64 16 0.661376 13.889 6.614' > "$out/topology.txt"
-python3 -B run.py "$out/replay" --length 2048 \
+bash run_v3.sh replay "$out/replay" --length 2048 \
   --modes coverage-profile --last-layer 0 --hbm-topology "$out/topology.txt"
 bash build.sh --test-hbm-topology
 for mode in solo same peer independent fairness multi map page-map credits write-data-completion; do
@@ -92,12 +119,12 @@ Hybrid worker 收到 `V3_HBF_RECEIVER_TRACE=1` 时输出 `hbf_receiver.csv`。�
 完整回放 2K 和 4K 请求。
 
 ```bash
-bash build.sh
-out="runs/coverage-profile-full-$(date +%s%N)"
-python3 -B run.py "$out" --length 2048 4096 --modes coverage-profile
+bash run_v3.sh build
+out="$(cd .. && pwd)/results/coverage-profile-full-$(date +%s%N)"
+bash run_v3.sh replay "$out" --length 2048 4096 --modes coverage-profile
 ```
 
-输出位于 `$out/{2048,4096}/coverage-profile/`。完整回放通常需要几十分钟。
+输出位于 `$out/{2048,4096}/coverage-profile/`。完整回放通常需要几十分钟。4K 评分可用 `bash run_v3.sh score-4k OUTPUT --run coverage-profile DIRECTORY --timeline-dir TIMELINE --counters-dir COUNTERS` 显式选择回放和硬件采集目录。
 
 ## HBF 写回
 

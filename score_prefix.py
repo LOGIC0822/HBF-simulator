@@ -58,23 +58,38 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--length", nargs="+", type=int, choices=(2048, 4096), required=True)
     parser.add_argument("--selective", action="store_true")
+    parser.add_argument("--case", action="append", nargs=3, metavar=("LENGTH", "MODE", "DIRECTORY"),
+                        help="Score the supplied replay output directory against A100, without legacy A/B assertions")
     args = parser.parse_args()
+    cases_by_length = defaultdict(dict)
+    for length, mode, directory in args.case or ():
+        if not length.isdecimal() or int(length) not in args.length:
+            parser.error(f"--case length {length} must be included in --length")
+        cases = cases_by_length[int(length)]
+        if mode in cases:
+            parser.error(f"Duplicate --case for {length} {mode}")
+        cases[mode] = Path(directory).resolve()
+    if args.case and (args.selective or set(cases_by_length) != set(args.length)):
+        parser.error("Supply --case for every requested length, without --selective")
     summaries, operators = [], []
     for length in args.length:
         tag, layer = ("2k", 0) if length == 2048 else ("4k", 6)
         references = A100References(length)
-        cases = {"wave-weights": PROBES / f"{length}-layer{layer}/wave",
-                 "split-k": ROOT / f"runs/splitk-{tag}/{length}/split-k",
-                 "read-profile": ROOT / f"runs/profile-{tag}/{length}/read-profile"}
-        if args.selective:
-            cases["read-profile-selective"] = ROOT / f"runs/profile-selective-{tag}/{length}/read-profile"
+        if args.case:
+            cases = cases_by_length[length]
+        else:
+            cases = {"wave-weights": PROBES / f"{length}-layer{layer}/wave",
+                     "split-k": ROOT / f"runs/splitk-{tag}/{length}/split-k",
+                     "read-profile": ROOT / f"runs/profile-{tag}/{length}/read-profile"}
+            if args.selective:
+                cases["read-profile-selective"] = ROOT / f"runs/profile-selective-{tag}/{length}/read-profile"
         for mode, case in cases.items():
             rates = case / "decode_return_rates.txt"
             paces = dict(line.split() for line in rates.read_text().splitlines()) if rates.exists() else {}
             summary, nodes = score(case, length, mode, references, paces)
-            if mode == "wave-weights":
+            if not args.case and mode == "wave-weights":
                 base = {(r["phase"], r["step"], r["layer"], r["role"]): r for r in nodes}
-            else:
+            elif not args.case:
                 for row in nodes:
                     key = row["phase"], row["step"], row["layer"], row["role"]
                     prior = base[key]

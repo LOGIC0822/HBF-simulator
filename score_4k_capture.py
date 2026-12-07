@@ -120,16 +120,20 @@ def read_held_out(directory, phases):
     return {k: list(v.values()) for k, v in output.items()}
 
 
-def summarize(runs, output, counters_only):
+def summarize(runs, output, counters_only, timeline, counters):
     phases = capture(LENGTH)
-    hardware, events = ({}, {}) if counters_only else read_timeline(ROOT / "4k-hardware-timeline", phases)
-    reads = read_held_out(ROOT / "4k-hardware-counters", phases)
+    hardware, events = ({}, {}) if counters_only else read_timeline(timeline, phases)
+    reads = read_held_out(counters, phases)
     operators, totals = [], []
     for mode, case in runs.items():
+        result = archive.load(case / "result.json")
         steps = defaultdict(list)
         for node in archive.csv_rows(case / "model_nodes.csv"):
             if node.get("hbm_local_read") and node.get("host_wait_ns"):
                 steps[int(node["step"])].append(node)
+        if ({int(row["step"]): int(row["nodes"]) for row in result["steps"]} !=
+                {step: len(rows) for step, rows in steps.items()} or set(steps) != set(range(STEPS+1))):
+            raise ValueError(f"Replay ledger does not match the completed 4K run at {case}")
         for step, rows in steps.items():
             phase = "prefill" if step == 0 else "decode"
             selected = [key for key in hardware if key[1] == step]
@@ -184,13 +188,21 @@ def main():
              "coverage-profile-selective": ("combined-selective", "coverage-profile"),
              "attention-trace": ("attention-4k", "attention-trace")}
     parser.add_argument("--mode", action="append", choices=paths, default=[])
+    parser.add_argument("--run", action="append", nargs=2, metavar=("MODE", "DIRECTORY"),
+                        help="Score the given 4K replay output directory")
+    parser.add_argument("--timeline-dir", type=Path, default=ROOT / "4k-hardware-timeline")
+    parser.add_argument("--counters-dir", type=Path, default=ROOT / "4k-hardware-counters")
     parser.add_argument("--counters-only", action="store_true")
     args = parser.parse_args()
-    runs = {"wave-weights": CHAIN / "runs/wave-weights/4096/wave-weights"}
+    runs = {} if args.run else {"wave-weights": CHAIN / "runs/wave-weights/4096/wave-weights"}
     for mode in args.mode:
         root, case = paths[mode]
         runs[mode] = ROOT / "runs" / root / str(LENGTH) / case
-    summarize(runs, args.output, args.counters_only)
+    for mode, case in args.run or ():
+        if mode in runs:
+            parser.error(f"Duplicate replay mode {mode}")
+        runs[mode] = Path(case).resolve()
+    summarize(runs, args.output, args.counters_only, args.timeline_dir.resolve(), args.counters_dir.resolve())
 
 
 if __name__ == "__main__":

@@ -47,6 +47,7 @@ struct GpuL2Geometry {
     std::optional<std::uint64_t> page_placement_seed{};
     bool accelsim_a100 = false;
     GpuL2Replication replication = GpuL2Replication::both;
+    bool a100_slices = false;
 };
 
 // A line occupies one tag slot even if only one of its sectors has been filled.
@@ -56,6 +57,8 @@ public:
     using Mask = std::uint32_t;
     static constexpr Address line_bytes = 128;
     static constexpr Address sector_bytes = 32;
+    static constexpr unsigned slices_per_partition = 40;
+    static constexpr unsigned sets_per_slice = 256;
 
     GpuL2Tags(Address capacity, GpuL2Geometry geometry) : geometry_(geometry) {
         if (geometry.partitions != 1 && geometry.partitions != 2)
@@ -78,6 +81,10 @@ public:
             (geometry.address_map || geometry.page_placement_seed || capacity != (40ULL << 20) ||
              geometry.partitions != 2 || ways_ != 16 || geometry.partition_xor_mask))
             throw std::invalid_argument("Accel-Sim A100 requires 40 MiB, two partitions, 16 ways and no partition XOR mask");
+        if (geometry.a100_slices &&
+            (geometry.address_map || geometry.accelsim_a100 || geometry.page_placement_seed ||
+             geometry.partitions != 2 || ways_ != 16 || lines / ways_ != slices_per_partition * sets_per_slice))
+            throw std::invalid_argument("A100 slice mapping requires 40 MiB, two partitions and 16 ways");
         if (geometry.address_map) {
             if (geometry.address_map->empty()) throw std::invalid_argument("Empty GPU L2 address map");
             for (const auto& [base, location] : *geometry.address_map) {
@@ -144,6 +151,11 @@ public:
 
     unsigned partitions() const { return geometry_.partitions; }
     void set_replication(GpuL2Replication replication) { geometry_.replication = replication; }
+
+    unsigned slice(Address address, int requester) const {
+        const auto bank = requester < 0 ? partition(address) : unsigned(requester);
+        return bank * slices_per_partition + set_index(bank, address - address % line_bytes) / sets_per_slice;
+    }
 
 private:
     struct Line {
@@ -254,6 +266,15 @@ private:
             line = (line & (bit - 1)) | ((line >> 1) & ~(bit - 1));
         }
         if (geometry_.page_placement_seed) return page_placement_set(base, line, *geometry_.page_placement_seed);
+        if (geometry_.a100_slices) {
+            // A documented surrogate. A 256 B pair shares one slice, with
+            // high address bits rotating slices and hashing sets within a slice.
+            const auto pair = line / 2;
+            const auto stripe = pair / slices_per_partition;
+            const auto slice = (pair % slices_per_partition + stripe / 128) % slices_per_partition;
+            const auto set = 2 * ((stripe ^ (stripe >> 7)) % 128) + line % 2;
+            return slice * sets_per_slice + set;
+        }
         return line % banks_[0].sets.size();
     }
 
@@ -296,7 +317,11 @@ private:
     GpuL2Geometry geometry_;
     Address ways_;
     std::array<Bank, 2> banks_;
+#ifdef V3_L2_TAG_PROBE
     const bool tag_hint_ = std::getenv("V3_L2_TAG_LOOKUP_HINT") != nullptr;
+#else
+    static constexpr bool tag_hint_ = false;
+#endif
 };
 
 }  // namespace hbf_hybrid
