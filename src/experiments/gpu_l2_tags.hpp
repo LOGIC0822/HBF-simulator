@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <functional>
 #include <istream>
 #include <list>
 #include <memory>
@@ -101,32 +102,77 @@ public:
     }
 
     template<typename Evict>
-    void fill(Route route, Address address, Mask mask, int requester, Evict evict) {
+    void fill(Route route, Address address, Mask mask, int requester, Evict evict, bool streaming = false) {
         const auto [key, sector] = sector_key(route, address);
         const auto home = partition(address);
-        put(home, key, sector, mask, evict);
+        put(home, key, sector, mask, evict, streaming);
         const auto copy_on_fill = geometry_.replication == GpuL2Replication::both ||
                                   geometry_.replication == GpuL2Replication::fills;
         if (copy_on_fill && requester >= 0 && unsigned(requester) != home)
-            put(unsigned(requester), key, sector, mask, evict);
+            put(unsigned(requester), key, sector, mask, evict, streaming);
+    }
+
+    // Inspect the same victim(s) that put() will choose. No validity or recency changes.
+    template<typename Dirty>
+    bool needs_writeback(Route route, Address address, int requester, Dirty dirty,
+                         bool peer_only = false) const {
+        const auto key = sector_key(route, address).first;
+        const auto home = partition(address);
+        const auto copy_on_fill = geometry_.replication == GpuL2Replication::both ||
+                                  geometry_.replication == GpuL2Replication::fills;
+        std::array<std::optional<Line>, 2> victims{};
+        for (unsigned bank = 0; bank < geometry_.partitions; ++bank) {
+            const bool selected = peer_only ? int(bank) == requester
+                : bank == home || (copy_on_fill && int(bank) == requester);
+            if (!selected || banks_[bank].tags.count(key)) continue;
+            const auto& order = banks_[bank].sets[set_index(bank, key.base)].lru;
+            if (order.size() == ways_) victims[bank] = *victim_position(banks_[bank], order);
+        }
+        for (unsigned bank = 0; bank < geometry_.partitions; ++bank) {
+            if (!victims[bank]) continue;
+            const auto& victim = *victims[bank];
+            const auto& gone = banks_[bank].tags.at(victim);
+            const unsigned peer_bank = 1 - bank;
+            const auto peer = banks_[peer_bank].tags.find(victim);
+            const bool peer_keeps = peer != banks_[peer_bank].tags.end() &&
+                                    (!victims[peer_bank] || !(*victims[peer_bank] == victim));
+            for (unsigned i = 0; i < gone.sectors.size(); ++i) {
+                const auto mask = peer_keeps ? (gone.sectors[i] & ~peer->second.sectors[i]) : gone.sectors[i];
+                if (mask && dirty(victim.route, victim.base + i * sector_bytes, mask)) return true;
+            }
+        }
+        return false;
+    }
+
+    Mask peer_hit_mask(Route route, Address address, Mask mask, int requester) {
+        const auto [key, sector] = sector_key(route, address);
+        const auto local = request_partition(address, requester);
+        if (auto* found = lookup(local, key)) {
+            const auto local_mask = mask & found->sectors[sector];
+            if (local_mask) {
+                refresh(local, key, *found);
+                trace("tag_local_hit", key, sector, local_mask, local);
+            }
+            mask &= ~local_mask;
+        }
+        if (!mask) return 0;
+        auto* peer = lookup(1 - local, key);
+        if (!peer || (mask & ~peer->sectors[sector]))
+            throw std::logic_error("GPU L2 sector marked valid without a resident tag");
+        refresh(1 - local, key, *peer);
+        trace("tag_peer_hit", key, sector, mask, 1 - local);
+        return mask;
+    }
+
+    bool copies_peer_hits() const {
+        return geometry_.replication == GpuL2Replication::both ||
+               geometry_.replication == GpuL2Replication::peer_hits;
     }
 
     template<typename Evict>
-    bool hit(Route route, Address address, Mask mask, int requester, bool replicate, Evict evict) {
+    void publish_peer_hit(Route route, Address address, Mask mask, unsigned target, Evict evict) {
         const auto [key, sector] = sector_key(route, address);
-        const auto local = requester < 0 ? partition(address) : unsigned(requester);
-        if (auto* found = lookup(local, key)) {
-            refresh(local, key, *found);
-            if (!(mask & ~found->sectors[sector])) return false;
-        }
-        auto* peer = lookup(1 - local, key);
-        if (!peer)
-            throw std::logic_error("GPU L2 sector marked valid without a resident tag");
-        refresh(1 - local, key, *peer);
-        const auto copy_on_hit = geometry_.replication == GpuL2Replication::both ||
-                                 geometry_.replication == GpuL2Replication::peer_hits;
-        if (replicate && copy_on_hit) put(local, key, sector, mask, evict);
-        return true;
+        put(target, key, sector, mask, evict);
     }
 
     void discard(Route route, Address address, Mask mask) {
@@ -136,6 +182,7 @@ public:
             auto found = bank.tags.find(key);
             if (found == bank.tags.end()) continue;
             auto& tag = found->second;
+            trace("tag_discard", key, sector, tag.sectors[sector] & mask, index);
             tag.sectors[sector] &= ~mask;
             if (!(tag.sectors[0] | tag.sectors[1] | tag.sectors[2] | tag.sectors[3])) {
                 bank.sets[set_index(index, key.base)].lru.erase(tag.position);
@@ -149,11 +196,29 @@ public:
         return requester == -1 || (requester >= 0 && unsigned(requester) < geometry_.partitions);
     }
 
+    using Observer = std::function<void(const char*, Route, Address, Mask, unsigned, unsigned, std::size_t)>;
+    void observe(Observer observer) { observer_ = std::move(observer); }
+    void protect(Route route, Address address) {
+        const auto [key, sector] = sector_key(route, address);
+        for (unsigned bank = 0; bank < geometry_.partitions; ++bank)
+            if (auto* tag = lookup(bank, key)) {
+                tag->protected_line = true;
+                has_priority_ = true;
+                trace("tag_priority", key, sector, tag->sectors[sector], bank);
+            }
+    }
+    std::size_t set(Address address, int requester) const {
+        return set_index(request_partition(address, requester), address - address % line_bytes);
+    }
     unsigned partitions() const { return geometry_.partitions; }
     void set_replication(GpuL2Replication replication) { geometry_.replication = replication; }
 
+    unsigned request_partition(Address address, int requester) const {
+        return requester < 0 ? partition(address) : unsigned(requester);
+    }
+
     unsigned slice(Address address, int requester) const {
-        const auto bank = requester < 0 ? partition(address) : unsigned(requester);
+        const auto bank = request_partition(address, requester);
         return bank * slices_per_partition + set_index(bank, address - address % line_bytes) / sets_per_slice;
     }
 
@@ -170,6 +235,7 @@ private:
     struct Tag {
         std::array<Mask, line_bytes / sector_bytes> sectors{};
         Recency::iterator position;
+        bool protected_line = false;
     };
     struct Set { Recency lru; };
     struct Bank {
@@ -283,31 +349,50 @@ private:
         lru.splice(lru.begin(), lru, tag.position);
     }
 
+    void trace(const char* event, Line key, unsigned sector, Mask mask, unsigned bank) const {
+        if (!observer_ || !mask) return;
+        const auto set = set_index(bank, key.base);
+        observer_(event, key.route, key.base + sector * sector_bytes, mask,
+                  bank, bank * slices_per_partition + set / sets_per_slice, set);
+    }
+
+    Recency::const_iterator victim_position(const Bank& bank, const Recency& order) const {
+        if (has_priority_) {
+            for (auto it = order.rbegin(); it != order.rend(); ++it)
+                if (!bank.tags.at(*it).protected_line) return std::prev(it.base());
+        }
+        return std::prev(order.end());
+    }
+
     template<typename Evict>
-    void put(unsigned index, Line key, unsigned sector, Mask mask, Evict evict) {
+    void put(unsigned index, Line key, unsigned sector, Mask mask, Evict evict, bool streaming = false) {
         auto& bank = banks_[index];
         auto& lru = bank.sets[set_index(index, key.base)].lru;
         if (auto* found = lookup(index, key)) {
             found->sectors[sector] |= mask;
-            lru.splice(lru.begin(), lru, found->position);
+            trace("tag_refill", key, sector, mask, index);
+            if (!streaming) lru.splice(lru.begin(), lru, found->position);
             return;
         }
         if (lru.size() == ways_) {
-            const auto victim = lru.back();
+            const auto victim_pos = victim_position(bank, lru);
+            const auto victim = *victim_pos;
             const auto old = bank.tags.find(victim);
             const auto peer = banks_[1 - index].tags.find(victim);
             for (unsigned i = 0; i < line_bytes / sector_bytes; ++i) {
                 auto lost = old->second.sectors[i];
+                trace("tag_evict", victim, i, lost, index);
                 if (peer != banks_[1 - index].tags.end()) lost &= ~peer->second.sectors[i];
                 if (lost) evict(victim.route, victim.base + i * sector_bytes, lost);
             }
             if (bank.recent == &old->second) bank.recent = nullptr;
             bank.tags.erase(old);
-            lru.pop_back();
+            lru.erase(victim_pos);
         }
-        lru.push_front(key);
-        auto& tag = bank.tags.emplace(key, Tag{{}, lru.begin()}).first->second;
+        const auto position = lru.insert(streaming ? lru.end() : lru.begin(), key);
+        auto& tag = bank.tags.emplace(key, Tag{{}, position}).first->second;
         tag.sectors[sector] = mask;
+        trace("tag_fill", key, sector, mask, index);
         if (tag_hint_) {
             bank.recent_key = key;
             bank.recent = &tag;
@@ -315,6 +400,8 @@ private:
     }
 
     GpuL2Geometry geometry_;
+    Observer observer_;
+    bool has_priority_ = false;
     Address ways_;
     std::array<Bank, 2> banks_;
 #ifdef V3_L2_TAG_PROBE

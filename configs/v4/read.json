@@ -1,0 +1,33 @@
+{
+  "ports": {
+    "hbm": {
+      "gbps": 1766,
+      "latency_ns": 191
+    },
+    "lhb": {
+      "gbps": 512,
+      "latency_ns": 0
+    },
+    "hbf_return": {
+      "gbps": 128,
+      "latency_ns": 20,
+      "max_in_flight": 8
+    },
+    "gpu_return": {
+      "gbps": 2800.0,
+      "latency_ns": 10.0,
+      "max_in_flight": 128
+    },
+    "rx": {
+      "gbps": 512,
+      "latency_ns": 0,
+      "max_in_flight": 16
+    }
+  },
+  "address_qkv_layers": [
+    0,
+    35
+  ],
+  "object_routes": {},
+  "memory_counters": true
+}

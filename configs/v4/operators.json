@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "prefill": {
+    "gate_up": {
+      "grouping": "K16",
+      "cta_order": "locality"
+    },
+    "down": {
+      "grouping": "K16",
+      "cta_order": "locality",
+      "output_overlap": "per-region"
+    },
+    "attention": {
+      "policy": "exact-trace-or-resident-cta",
+      "exact_trace_tokens": 2048,
+      "peer_replication": "v1"
+    },
+    "gemm_service": {
+      "source_sm_mhz": 1260,
+      "candidate_sm_mhz": 1410,
+      "frequency_rule": "Preserve entry overhead; scale only the Gate/Up and Down K16 compute budget by source / target frequency.",
+      "k16_read_window": 1
+    }
+  },
+  "decode": {
+    "gate_up": "group-weight-pipeline",
+    "down": "original-cta",
+    "attention": "r2",
+    "r2_dependency_cycles": {
+      "panel_state": 999,
+      "merge_per_split": 296
+    }
+  }
+}

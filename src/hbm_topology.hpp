@@ -19,17 +19,19 @@ public:
     static constexpr Address burst_bytes = 32;
 
     using Action = std::function<void()>;
-    using Schedule = std::function<void(Time, Action)>;
+    using Schedule = std::function<void(Time, EventPhase, Action)>;
     using Trace = Memory::Observer;
+    using Horizon = std::function<Time()>;
 
     HbmTopology(HbmTopologyConfig config, PortTiming port, const Time& now, Counters& counters,
-                Schedule schedule, Trace trace)
+                Schedule schedule, Trace trace, Horizon horizon = {})
         : config_(std::move(config)), now_(now), counters_(counters), schedule_(std::move(schedule)),
-          trace_(std::move(trace)), propagation_(port.propagation) {
+          trace_(std::move(trace)), horizon_(std::move(horizon)), propagation_(port.propagation) {
         const auto stripe = config_.stripe_bytes;
         if (!config_.channels || config_.channels > 40 || !stripe || stripe < burst_bytes ||
             stripe > page_bytes || stripe % burst_bytes || page_bytes % stripe ||
             !config_.read_queue_bursts || !config_.write_queue_bursts || !config_.read_batch_bursts ||
+            !config_.max_contiguous_bursts || (config_.max_contiguous_bursts > 1 && !horizon_) ||
             config_.command_interval == no_deadline || config_.read_to_write == no_deadline ||
             config_.write_to_read == no_deadline || port.max_in_flight ||
             !std::isfinite(port.bytes_per_ns) || port.bytes_per_ns <= 0 || port.propagation == no_deadline) {
@@ -55,13 +57,14 @@ public:
     }
 
     void enqueue(HbmDirection direction, Route route, Address address, Address bytes, Action done,
-                 std::function<bool()> background, std::optional<ReplicaLocation> replica, bool gpu_read) {
+                 std::function<bool()> background, std::optional<ReplicaLocation> replica, bool gpu_read,
+                 std::optional<FragmentRef> link) {
         const auto end = address + bytes;
         auto mapping = map(address, end);
         const auto stripe = config_.stripe_bytes;
         if (mapping.end == end && (mapping.lanes == 1 || bytes <= stripe - address % stripe)) {
             submit(lane_of(address, mapping), direction,
-                   {route, address, bytes, stripe * mapping.lanes, std::move(done), std::move(background), replica, gpu_read});
+                   {route, address, bytes, stripe * mapping.lanes, std::move(done), std::move(background), replica, gpu_read, link});
             return;
         }
         auto parts = std::make_shared<std::size_t>(0);
@@ -79,7 +82,7 @@ public:
                                      (first - first_stripe);
                 const unsigned lane = lane_of(first_stripe, mapping);
                 ++*parts;
-                submit(lane, direction, {route, first, size, period, arrived, background, replica, gpu_read});
+                submit(lane, direction, {route, first, size, period, arrived, background, replica, gpu_read, link});
             }
             address = mapping.end;
             if (address < end) mapping = map(address, end);
@@ -100,6 +103,7 @@ private:
         std::function<bool()> background;
         std::optional<ReplicaLocation> replica;
         bool gpu_read;
+        std::optional<FragmentRef> link;
     };
 
     struct Queue {
@@ -219,7 +223,7 @@ private:
         const auto at = std::max({first, channel.command_free, now_});
         if (at >= channel.wake_at) return;
         channel.wake_at = at;
-        schedule_(at, [this, &channel] {
+        schedule_(at, EventPhase::arbitrate, [this, &channel] {
             if (channel.wake_at != now_) return;
             channel.wake_at = no_deadline;
             issue(channel);
@@ -245,9 +249,10 @@ private:
                 chosen = other;
             }
             if (chosen.ready_at <= now_) {
-                burst(channel.id * 2 + index, channel.lanes[index], chosen.direction);
+                const auto count = contiguous_grant(channel, index, chosen.direction);
+                burst(channel.id * 2 + index, channel.lanes[index], chosen.direction, count);
                 channel.next_lane = 1 - index;
-                channel.command_free = add(now_, config_.command_interval);
+                channel.command_free = add(channel.lanes[index].free - full_burst_, config_.command_interval);
             }
         }
         arm(channel);
@@ -258,11 +263,28 @@ private:
         return predicate && predicate();
     }
 
+    unsigned contiguous_grant(const Channel& channel, unsigned index, HbmDirection direction) const {
+        if (config_.max_contiguous_bursts == 1 || config_.command_interval > full_burst_) return 1;
+        const auto& lane = channel.lanes[index];
+        const auto& peer = channel.lanes[1 - index];
+        const auto d = static_cast<unsigned>(direction);
+        if (peer.queues[0].outstanding || peer.queues[1].outstanding || lane.queues[1 - d].outstanding) return 1;
+        const auto& queue = lane.queues[d];
+        const auto& span = queue.spans.front();
+        if (queue.admitted <= 1 || span.address % burst_bytes || span.background) return 1;
+        const auto next_event = horizon_();
+        if (next_event <= now_) return 1;
+        const Address contiguous = std::min(span.bytes, config_.stripe_bytes - span.address % config_.stripe_bytes);
+        const auto before_event = (next_event - now_ - 1) / full_burst_ + 1;
+        return std::max<Address>(1, std::min<Address>({before_event, queue.admitted, config_.max_contiguous_bursts,
+                                                      contiguous / burst_bytes}));
+    }
+
     void account_overlap(Lane& lane, bool gpu_read, bool staged_write) {
         lane.gpu_read_on_wire = gpu_read;
         auto& overlap = counters_.hbm_gpu_read_overlaps_staged_fs;
         if (lane.gpu_read_on_wire) {
-            counters_.hbm_gpu_read_wire_fs += full_burst_;
+            counters_.hbm_gpu_read_wire_fs += lane.free - now_;
             if (staged_wire_end_ > now_) overlap += std::min(lane.free, staged_wire_end_) - now_;
         } else if (staged_write) {
             // Add only the extension to the union of staged data intervals.
@@ -278,32 +300,37 @@ private:
         }
     }
 
-    void burst(unsigned id, Lane& lane, HbmDirection direction) {
+    void burst(unsigned id, Lane& lane, HbmDirection direction, unsigned count) {
         const bool read = direction == HbmDirection::read;
         auto& queue = lane.queues[static_cast<unsigned>(direction)];
         auto& span = queue.spans.front();
-        const Address bytes = std::min(span.bytes, burst_bytes - span.address % burst_bytes);
-        lane.free = add(now_, full_burst_);
+        const Address bytes = count > 1 ? count * burst_bytes : std::min(span.bytes, burst_bytes - span.address % burst_bytes);
+        if (full_burst_ > (no_deadline - now_ - 1) / count)
+            throw std::overflow_error("HBM grant duration overflow");
+        lane.free = add(now_, count * full_burst_);
         const auto completed_at = add(lane.free, !read && config_.write_data_completion ? 0 : propagation_);
         account_overlap(lane, span.gpu_read, !read && span.route == Route::staged);
         if (lane.last && *lane.last != direction) ++counters_.hbm_direction_switches;
         lane.last = direction;
         lane.reads_while_writes_wait = read && lane.queues[1].admitted ? lane.reads_while_writes_wait + 1 : 0;
-        if (read) ++counters_.hbm_read_bursts;
+        ++counters_.hbm_topology_grants;
+        if (read) counters_.hbm_read_bursts += count;
         else {
-            ++counters_.hbm_write_bursts;
-            if (span.route == Route::staged) ++counters_.hbm_staged_write_bursts;
+            counters_.hbm_write_bursts += count;
+            if (span.route == Route::staged) counters_.hbm_staged_write_bursts += count;
         }
         if (config_.trace_bursts && trace_) {
             trace_({now_, read ? "hbm_pseudo_read_start" : "hbm_pseudo_write_start",
-                    span.route, span.address, bytes, id, span.replica});
+                    span.route, span.address, bytes, id, span.replica, {}, {}, span.link});
             const TraceEvent end{lane.free, read ? "hbm_pseudo_read_end" : "hbm_pseudo_write_end",
-                                 span.route, span.address, bytes, id, span.replica};
-            schedule_(lane.free, [this, end] { trace_(end); });
+                                 span.route, span.address, bytes, id, span.replica, {}, {}, span.link};
+            schedule_(lane.free, EventPhase::publish, [this, end] { trace_(end); });
         }
-        --queue.outstanding;
+        queue.outstanding -= count;
         if (config_.credit_until_completion) {
-            queue.completions.push_back(completed_at);
+            // Preserve every credit's own completion timestamp.
+            for (unsigned i = count; i; --i)
+                queue.completions.push_back(completed_at - (i - 1) * full_burst_);
             refresh(queue, direction);
         } else {
             queue.admitted = std::min<Address>(queue.outstanding, depth(direction));
@@ -314,7 +341,7 @@ private:
             if (span.address % config_.stripe_bytes == 0)
                 span.address += span.period - config_.stripe_bytes;
         } else {
-            schedule_(completed_at, std::move(span.done));
+            schedule_(completed_at, EventPhase::publish, std::move(span.done));
             queue.spans.pop_front();
         }
     }
@@ -324,6 +351,7 @@ private:
     Counters& counters_;
     Schedule schedule_;
     Trace trace_;
+    Horizon horizon_;
     Time propagation_;
     Time full_burst_ = 0;
     Time staged_wire_end_ = 0;

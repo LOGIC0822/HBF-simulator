@@ -1,0 +1,65 @@
+{
+  "l2": {
+    "capacity_B": 41943040,
+    "ways": 16,
+    "partitions": 2,
+    "slices": 80,
+    "placement": "xor",
+    "replacement": "LRU",
+    "return_organization": "per-slice",
+    "lookup_ns": 193.84100198412696,
+    "slice_GBs": 72.0,
+    "sum_slice_GBs": 5760.0,
+    "fill_slots_per_slice": 32,
+    "readers_per_fill": 16,
+    "descriptors_per_slice": 64
+  },
+  "hbm": {
+    "backend": "fast_grouped",
+    "bandwidth_GBs": 1766,
+    "propagation_ns": 191,
+    "groups": 8,
+    "stripe_B": 256,
+    "quantum_B": 256,
+    "queue_entries_per_direction": 32,
+    "read_to_write_ns": 8,
+    "write_to_read_ns": 8
+  },
+  "gpu_return": {
+    "gbps": 2800.0,
+    "latency_ns": 10.0,
+    "max_in_flight": 128
+  },
+  "gpu_issue": {
+    "request_default": "base",
+    "selected_cta_layer_index": 1,
+    "selected_attention_r2_layer_index": 1,
+    "gpu_compute": "existing Group plus selected CTA/R2",
+    "warp_dependencies": "existing"
+  },
+  "hybrid": {
+    "immutable_page_B": 4096,
+    "device_credits": 32,
+    "rx_capacity_B": 131072,
+    "l2_fill_capacity_B": 4194304,
+    "gpu_receiver_capacity_B": 4194304,
+    "hbf_return": {
+      "gbps": 128,
+      "latency_ns": 20,
+      "max_in_flight": 8
+    },
+    "rx": {
+      "gbps": 512,
+      "latency_ns": 0,
+      "max_in_flight": 16
+    },
+    "lhb": {
+      "gbps": 512,
+      "latency_ns": 0
+    },
+    "writeback_candidate": "disabled",
+    "capacity": "scenario parameter for the Staged HBM replica and Direct LHB"
+  },
+  "issue_control_use": "paired diagnostics only",
+  "host_timing": "device_only"
+}

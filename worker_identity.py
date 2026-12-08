@@ -9,16 +9,6 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_WORKSPACE = Path("/home/ms-admin/workspace/xinhaozhao/ali")
-
-
-def configured_path(name, default):
-    return Path(os.environ.get(name, default)).expanduser().resolve()
-
-
-def results_root():
-    workspace = configured_path("HBF_WORKSPACE_ROOT", DEFAULT_WORKSPACE)
-    return configured_path("HBF_RESULTS_ROOT", workspace / "results")
 
 
 def checksum(path):
@@ -30,17 +20,13 @@ def checksum(path):
 
 
 def inputs(chain, target, allocator=None):
-    results = results_root()
-    workspace = configured_path("HBF_WORKSPACE_ROOT", DEFAULT_WORKSPACE)
-    systemc = configured_path("HBF_SYSTEMC_ROOT", os.environ.get(
-        "SYSTEMC_ROOT", results / "qwen3-attention-physical-l2-20261130/deps/systemc-install"))
-    sdk = configured_path("HBF_SDK_ROOT", workspace / "sim_out_partner_hbf_systemc_0.2.0_linux_x86_64_sc234_20260830")
+    systemc = Path(os.environ["HBF_SYSTEMC_ROOT"]).resolve(strict=True)
+    sdk = Path(os.environ["HBF_SDK_ROOT"]).resolve(strict=True)
     adapter = chain / "gpu_simulator/longbench/model_session.py"
     if 'expected = ["READY", version, "2"]' not in adapter.read_text():
-        raise ValueError(f"Protocol adapter at {adapter} requires prepare_v3.sh")
+        raise ValueError(f"Protocol adapter at {adapter} does not implement the required node protocol")
     files = {
-        ROOT / "build.sh", ROOT / "v3-runtime.patch", adapter,
-        chain / "gpu_simulator/references.py", chain / "gpu_simulator/longbench/read_options.py",
+        ROOT / "build.sh", *(chain / "gpu_simulator").rglob("*.py"),
         *ROOT.glob("src/*.cpp"), *ROOT.glob("src/*.hpp"),
         ROOT / "src/experiments/gpu_l2_tags.hpp",
         *chain.glob("native/*.hpp"), *chain.glob("gpu_simulator/longbench/*.hpp"),

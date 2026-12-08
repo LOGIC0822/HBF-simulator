@@ -1,6 +1,7 @@
 #pragma once
 
 #include "memory.hpp"
+#include "gpu_memory_issue.hpp"
 #include "prefetch.hpp"
 #include "supply.hpp"
 
@@ -11,7 +12,7 @@
 
 namespace hbf_hybrid {
 
-enum class CachePolicy { cached, bypass };
+enum class CachePolicy { cached, bypass, lookup_only, streaming };
 
 struct GpuAccess {
     Route route;
@@ -20,6 +21,8 @@ struct GpuAccess {
     unsigned spans = 1;
     Address stride = 0;
     CachePolicy cache = CachePolicy::cached;
+    RequestIdentity identity{};
+    std::optional<GpuIssueSource> issue_source{};
 
     Address bytes() const { return span_bytes * spans; }
 
@@ -45,10 +48,10 @@ public:
     using Store = std::function<void(Address, Address, Done)>;
 
     GpuReplaySupply(Config config, ReadDevice* device, Route weight_route, Address a_bytes,
-                    Address b_bytes, Observer observer, Address c_bytes = 0)
+                    Address b_bytes, Observer observer, Address c_bytes = 0, bool phased_core = false)
         : memory(config, device, observer), prefetch_(memory), local_limit(config.hbm_local_bytes), weight_route(weight_route),
           a_bytes(a_bytes), b_bytes(b_bytes), c_bytes(c_bytes ? c_bytes : a_bytes),
-          trace(std::move(observer)) {
+          trace(std::move(observer)), phased_core_(phased_core) {
         if (device) memory.register_source(0, b_bytes);
     }
 
@@ -60,10 +63,36 @@ public:
 
     double now() const override { return ns(memory.now()); }
     Time now_fs() const { return memory.now(); }
+    bool phased_core() const { return phased_core_; }
+    void schedule_fs(Time time, EventPhase phase, std::function<void()> event) {
+        memory.schedule(time, phase, std::move(event));
+    }
+
+    void emit(const TraceEvent& event) const { if (trace) trace(event); }
+
+    void read_fill(Route route, ReadSpan range, Memory::ReadFragment ready, std::vector<ReadSpan> valid_ranges = {},
+                   RequestIdentity identity = {}) {
+        auto replica = std::make_shared<std::optional<ReplicaLocation>>();
+        memory.submit({route, AccessOperation::read, range.address, range.address, range.bytes, identity, std::move(valid_ranges),
+                       ReadEndpoint::l2_fill},
+            [replica](const AddressFragment& fragment, Time) { *replica = fragment.replica; },
+            [range, ready = std::move(ready), replica](Time at, RequestStatus status) {
+                ready(range, at, status == RequestStatus::completed, *replica);
+            });
+    }
+
+    void return_l2(Route route, Address address, Address bytes, Event ready) {
+        memory.return_from_l2(route, address, bytes, [ready = std::move(ready)](Time at, bool ok) {
+            if (!ok) throw std::runtime_error("L2 return failed");
+            ready(ns(at));
+        });
+    }
     void set_hbm_gpu_return_rate(double bytes_per_ns) { memory.set_hbm_gpu_return_rate(bytes_per_ns); }
 
     void schedule(double time, Event event) override {
-        memory.schedule(ticks(time), [this, event = std::move(event)] {
+        // A callback's double timestamp can round below its exact tick on a long timeline.
+        const auto at = time == now() ? now_fs() : ticks(time);
+        memory.schedule(at, [this, event = std::move(event)] {
             event(ns(memory.now()));
         });
     }
@@ -134,6 +163,19 @@ public:
         ranges.reserve(access.spans);
         for (unsigned row = 0; row < access.spans; ++row)
             ranges.push_back({access.address + access.stride * row, access.span_bytes});
+        if (phased_core_ && access.cache == CachePolicy::bypass &&
+            (access.route == Route::hbm || access.spans == 1)) {
+            const auto base = ranges.front().address;
+            const auto extent = ranges.back().address + ranges.back().bytes - base;
+            if (access.spans == 1 || access.stride == access.span_bytes) ranges.clear();
+            else for (auto& range : ranges) range.address -= base;
+            memory.submit({access.route, AccessOperation::read, base, base, extent, access.identity, std::move(ranges)},
+                          [](const AddressFragment&, Time) {},
+                          [done = std::move(done)](Time at, RequestStatus status) {
+                              done(ns(at), status == RequestStatus::completed, {});
+                          });
+            return;
+        }
         read_ranges(access.route, std::move(ranges), std::move(done));
     }
 
@@ -168,7 +210,9 @@ public:
     }
 
     void set_gpu_store(Store store) { gpu_store = std::move(store); }
-    void write_l2_sector(Address address) { memory.write_l2_sector(address); }
+    void write_l2_sector(Address address, Memory::Done done = {}) {
+        memory.write_l2_sector(address, std::move(done));
+    }
 
     void read(const gpu_replay::Access& access, Done done) override {
         const auto request = access_of(access);
@@ -231,6 +275,7 @@ private:
     Observer trace;
     LocalWrite local_write;
     Store gpu_store;
+    bool phased_core_;
 };
 
 }  // namespace hbf_hybrid

@@ -1,5 +1,6 @@
 #include "memory.hpp"
 #include "hbm_topology.hpp"
+#include "credits.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,19 +11,13 @@
 #include <queue>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
 
 namespace hbf_hybrid {
 namespace {
-
-Time add_time(Time first, Time second) {
-    if (second >= no_deadline - first) {
-        throw std::overflow_error("Hybrid event exceeds the simulated time range");
-    }
-    return first + second;
-}
 
 Time transfer_time(Address bytes, double rate) {
     if (rate == 0) return 0;
@@ -37,14 +32,21 @@ void require_range(Address address, Address bytes, Address limit) {
     }
 }
 
-struct Event {
+struct EventOrder {
     Time time;
+    unsigned round;
+    EventPhase phase;
+};
+
+struct Event {
+    EventOrder order;
     std::uint64_t sequence;
     // 事件出队时移动回调。堆的比较键只包含时刻和顺序号。
     mutable std::function<void()> action;
 
     bool operator>(const Event& other) const {
-        return std::tie(time, sequence) > std::tie(other.time, other.sequence);
+        return std::tie(order.time, order.round, order.phase, sequence) >
+               std::tie(other.order.time, other.order.round, other.order.phase, other.sequence);
     }
 };
 
@@ -55,6 +57,7 @@ struct Transfer {
     std::function<void()> done;
     std::function<bool()> background;
     std::optional<ReplicaLocation> replica;
+    std::optional<FragmentRef> link;
 };
 
 struct Port {
@@ -66,6 +69,7 @@ struct Port {
     std::uint32_t in_flight = 0;
     std::function<void()> wake{};
     unsigned trace_id = 0;
+    bool wake_scheduled = false;
 };
 
 using Direction = HbmDirection;
@@ -78,6 +82,7 @@ struct ChannelTransfer {
 struct HbmChannel {
     Port port;
     std::array<std::deque<ChannelTransfer>, 2> queues;
+    std::array<std::deque<ChannelTransfer>, 2> upstream;
     std::optional<Direction> last_direction{};
     Time last_wire_end = 0;
     bool turn_wakeup = false;
@@ -96,6 +101,8 @@ struct Part {
     Done done;
     bool prepare_only = false;
     bool speculative = false;
+    std::optional<FragmentRef> link{};
+    ReadEndpoint endpoint = ReadEndpoint::gpu_receiver;
 
     Address page() const { return address - address % page_bytes; }
 };
@@ -172,6 +179,7 @@ struct Writeback {
 struct AcceptedRequest {
     Address page;
     bool write;
+    CreditPool::Ticket credit;
 };
 
 }  // namespace
@@ -180,6 +188,8 @@ class Memory::Impl {
 public:
     Impl(Config config, ReadDevice* device, Observer observer)
         : config_(config), device_(device), observer_(std::move(observer)),
+          receive_credits_(config.address_receive_bytes), fill_credits_(config.address_l2_fill_bytes),
+          device_credits_(config.device_credits),
           hbm_{config.hbm, "hbm_bus_start", "hbm_bus_end", {}},
           sram_{config.sram, "sram_port_start", "sram_port_end", {}},
           gpu_{config.gpu_return, "gpu_return_start", "gpu_return_end", {}},
@@ -196,13 +206,15 @@ public:
             config.lhb_capacity > config.sram_capacity ||
             config.rx_capacity > config.sram_capacity - config.lhb_capacity ||
             sram_tx_bytes > config.sram_capacity - config.lhb_capacity - config.rx_capacity ||
+            !config.address_receive_bytes || !config.address_fragment_bytes || !config.address_l2_fill_bytes ||
             config.tx_capacity % page_bytes || (config.tx_capacity && !device) ||
             (device && !config.device_credits)) {
             throw std::invalid_argument("Invalid Hybrid memory configuration");
         }
         if (const auto channels = config.hbm_channels) {
             if (!channels->groups || channels->groups > 40 || channels->stripe_bytes < 32 ||
-                channels->stripe_bytes > page_bytes || page_bytes % channels->stripe_bytes)
+                channels->stripe_bytes > page_bytes || page_bytes % channels->stripe_bytes ||
+                channels->service_quantum_bytes % 32)
                 throw std::invalid_argument("HBM channel groups require a sector-aligned stripe dividing a page");
             auto timing = config.hbm;
             timing.bytes_per_ns /= channels->groups;
@@ -217,7 +229,13 @@ public:
         if (config.hbm_topology) {
             if (config.hbm_channels) throw std::invalid_argument("Select one HBM controller model");
             topology_.emplace(*config.hbm_topology, config.hbm, now_, counters_,
-                [this](Time at, std::function<void()> work) { schedule(at, std::move(work)); }, observer_);
+                [this](Time at, EventPhase phase, std::function<void()> work) {
+                    schedule(at, phase, std::move(work));
+                }, observer_ ? Observer([this](const TraceEvent& event) { emit(event); }) : Observer{},
+                [this] {
+                    if (!accepted_.empty() || device_busy_) return now_;
+                    return std::min(advance_limit_, events_.empty() ? no_deadline : events_.top().order.time);
+                });
         }
         tx_slots_.base = config.lhb_capacity + config.rx_capacity;
         const auto staged_pages = page_limit(Route::staged);
@@ -238,10 +256,23 @@ public:
     }
 
     void schedule(Time at, std::function<void()> action) {
+        schedule(at, EventPhase::notify, std::move(action));
+    }
+
+    void schedule(Time at, EventPhase phase, std::function<void()> action) {
         if (at < now_ || at == no_deadline || !action) {
             throw std::invalid_argument("Invalid Hybrid event");
         }
-        events_.push({at, sequence_++, std::move(action)});
+        unsigned round = 0;
+        if (last_event_ && last_event_->time == at) {
+            round = last_event_->round + (phase <= last_event_->phase ||
+                                          last_event_->phase == EventPhase::arbitrate);
+        }
+        if (round >= 10000)
+            throw std::logic_error("Hybrid same-tick event rounds did not make progress");
+        if (sequence_ == std::numeric_limits<std::uint64_t>::max())
+            throw std::overflow_error("Hybrid event sequence exhausted");
+        events_.push({{at, round, phase}, sequence_++, std::move(action)});
     }
 
     void run(Time deadline) {
@@ -250,14 +281,15 @@ public:
         if (deadline != no_deadline) {
             now_ = deadline;
         } else if (!flights_.empty() || !returning_.empty() || !writebacks_.empty() ||
-                   pending_pages() || !accepted_.empty()) {
-            throw std::logic_error("Hybrid requests remain with no future event to release resources");
+                   pending_pages() || !accepted_.empty() || !address_requests_.empty() || !l2_returns_.empty()) {
+            throw std::logic_error("Hybrid requests cannot progress: " + waiting_resources());
         }
     }
 
     void run_until(const std::function<bool()>& completed) {
         while (!completed()) {
-            if (!advance_one(no_deadline)) throw std::logic_error("No event can finish the Hybrid consumer");
+            if (!advance_one(no_deadline))
+                throw std::logic_error("No event can finish the Hybrid consumer: " + waiting_resources());
         }
     }
 
@@ -285,6 +317,45 @@ public:
     void read(Route route, Address address, Address bytes, Done done) {
         if (!done) throw std::invalid_argument("Hybrid read needs a completion callback");
         read_ranges(route, {{address, bytes}}, [done = std::move(done)](Time at, bool ok, auto) { done(at, ok); });
+    }
+
+    std::uint64_t submit(AddressRequest request, AddressDelivery deliver, AddressDone done) {
+        if (!deliver || !done || (request.operation == AccessOperation::write && request.route != Route::hbm))
+            throw std::invalid_argument("Invalid Hybrid address request");
+        require_range(request.logical_address, request.bytes, std::numeric_limits<Address>::max());
+        if (request.route == Route::hbm) {
+            require_range(request.backend_address, request.bytes, config_.hbm_local_bytes);
+        } else {
+            require_source(request.route, request.backend_address, request.bytes);
+        }
+        if (request.valid_ranges.empty()) request.valid_ranges.push_back({0, request.bytes});
+        Address previous_end = 0;
+        for (const auto& range : request.valid_ranges) {
+            require_range(range.address, range.bytes, request.bytes);
+            if (range.address < previous_end)
+                throw std::invalid_argument("Hybrid address request has overlapping or unordered valid ranges");
+            previous_end = range.address + range.bytes;
+        }
+        const auto id = new_request_id();
+        address_requests_.emplace(id, PendingAddress{std::move(request), std::move(deliver), std::move(done)});
+        address_waiters_.push_back(id);
+        wake_address_requests();
+        return id;
+    }
+
+    bool cancel(std::uint64_t id) {
+        const auto request = address_requests_.find(id);
+        if (request == address_requests_.end() || request->second.stop) return false;
+        request->second.stop = RequestStatus::cancelled;
+        schedule(now_, EventPhase::notify, [this, id] { finish_address_request(id); });
+        wake_address_requests();
+        return true;
+    }
+
+    void return_from_l2(Route route, Address address, Address bytes, Done done) {
+        if (!bytes || !done) throw std::invalid_argument("An L2 response needs data and a receiver");
+        l2_returns_.push_back({route, address, bytes, std::move(done)});
+        wake_address_requests();
     }
 
     void read_ranges(Route route, std::vector<ReadSpan> ranges, ReadDone done, ReadFragment fragment = {}) {
@@ -393,30 +464,42 @@ public:
         return Prefetch::issued;
     }
 
-    void write_local(Address address, Address bytes, Done done) {
+    void replay_local_hbm_offer(AccessOperation operation, Address address, Address bytes, Done done) {
+        require_range(address, bytes, config_.hbm_local_bytes);
+        if (!done) throw std::invalid_argument("Controller replay needs a completion callback");
+        const bool read = operation == AccessOperation::read;
+        (read ? counters_.hbm_local_read : counters_.hbm_local_write) += bytes;
+        enqueue_hbm(read ? Direction::read : Direction::write, Route::hbm, address, bytes,
+                    [this, done = std::move(done)] { done(now_, true); }, {}, {}, read);
+    }
+
+    void write_local(Address address, Address bytes, Done done, std::optional<FragmentRef> link = {}) {
         require_range(address, bytes, config_.hbm_local_bytes);
         if (!done) throw std::invalid_argument("Hybrid write needs a completion callback");
         counters_.hbm_local_write += bytes;
-        enqueue_hbm(Direction::write, Route::hbm, address, bytes, [this, done = std::move(done)] {
-            done(now_, true);
-        });
+        enqueue_hbm(Direction::write, Route::hbm, address, bytes, [this, address, bytes, done = std::move(done), link] {
+            if (link) trace("hbm_write_visible", Route::hbm, address, bytes, 0, {}, link);
+            schedule(now_, EventPhase::notify, [this, done] { done(now_, true); });
+        }, {}, {}, false, link);
     }
 
-    void write_l2_sector(Address address) {
+    void write_l2_sector(Address address, Done done) {
         require_range(address, l2_sector_bytes, config_.hbm_local_bytes);
         if (address % l2_sector_bytes) throw std::invalid_argument("Unaligned GPU L2 writeback");
         ++dirty_writes_[address].pending;
         counters_.hbm_l2_writeback_submitted_bytes += l2_sector_bytes;
         auto& peak = counters_.peak_hbm_l2_writeback_in_flight_bytes;
         peak = std::max(peak, counters_.hbm_l2_writeback_submitted_bytes - counters_.hbm_l2_writeback_completed_bytes);
-        write_local(address, l2_sector_bytes, [this, address](Time at, bool ok) {
+        write_local(address, l2_sector_bytes, [this, address, done = std::move(done)](Time at, bool ok) {
             if (!ok) throw std::runtime_error("GPU L2 writeback failed");
             counters_.hbm_l2_writeback_completed_bytes += l2_sector_bytes;
             auto write = dirty_writes_.find(address);
-            if (--write->second.pending) return;
-            auto waiters = std::move(write->second.waiters);
-            dirty_writes_.erase(write);
-            for (auto& waiter : waiters) schedule(at, std::move(waiter));
+            if (!--write->second.pending) {
+                auto waiters = std::move(write->second.waiters);
+                dirty_writes_.erase(write);
+                for (auto& waiter : waiters) schedule(at, std::move(waiter));
+            }
+            if (done) done(at, true);
         });
     }
 
@@ -459,32 +542,262 @@ public:
     }
 
 private:
-    void read_hbm(Address address, Address bytes, Done done) {
+    struct L2Return {
+        Route route;
+        Address address, bytes;
+        Done done;
+    };
+
+    struct PendingAddress {
+        AddressRequest request;
+        AddressDelivery deliver;
+        AddressDone done;
+        Address submitted = 0;
+        std::size_t next_range = 0;
+        Address range_offset = 0;
+        std::uint64_t next_fragment = 0;
+        std::size_t in_flight = 0;
+        std::optional<RequestStatus> stop{};
+        bool blocked = false;
+    };
+
+    std::uint64_t new_request_id() {
+        if (next_request_id_ == std::numeric_limits<std::uint64_t>::max())
+            throw std::overflow_error("Hybrid request IDs exhausted");
+        return next_request_id_++;
+    }
+
+    std::string waiting_resources() const {
+        std::string waiting = "SDK accepted=" + std::to_string(accepted_.size()) +
+                              " busy=" + std::to_string(device_busy_) +
+                              ", RX bytes=" + std::to_string(rx_used_) +
+                              ", page waiters=" + std::to_string(pending_pages()) +
+                              ", receiver bytes=" + std::to_string(receive_credits_.used());
+        if (!address_requests_.empty()) {
+            const auto& [id, request] = *address_requests_.begin();
+            waiting += ", request=" + std::to_string(id) +
+                       " submitted=" + std::to_string(request.submitted) +
+                       " in-flight=" + std::to_string(request.in_flight) +
+                       " blocked on=" + (request.blocked ? "receiver_bytes" : "backend");
+        }
+        if (!flights_.empty()) {
+            const auto& [page, flight] = *flights_.begin();
+            waiting += ", SDK request=" + std::to_string(flight.id) + " page=" + std::to_string(page);
+        }
+        return waiting;
+    }
+
+    void wake_address_requests() {
+        if (address_pump_pending_) return;
+        address_pump_pending_ = true;
+        schedule(now_, EventPhase::arbitrate, [this] {
+            address_pump_pending_ = false;
+            pump_l2_returns();
+            pump_address_requests();
+        });
+    }
+
+    void pump_l2_returns() {
+        while (!l2_returns_.empty()) {
+            auto& waiting = l2_returns_.front();
+            const auto bytes = std::min(waiting.bytes, config_.address_receive_bytes);
+            if (bytes > receive_credits_.available()) return;
+            const auto ticket = *receive_credits_.reserve(bytes, new_request_id());
+            const bool tail = bytes == waiting.bytes;
+            auto done = tail ? std::move(waiting.done) : Done{};
+            const auto route = waiting.route;
+            const auto address = waiting.address;
+            waiting.bytes -= bytes;
+            if (tail) l2_returns_.pop_front();
+            else waiting.address += bytes;
+            trace_return_credit("l2_receiver_accept", route, address, ticket);
+            return_to_gpu(route, address, bytes, [this, route, address, done = std::move(done), ticket](Time at, bool ok) {
+                receive_credits_.release(ticket);
+                trace_return_credit("l2_receiver_release", route, address, ticket);
+                if (done) done(at, ok);
+                if (!l2_returns_.empty() || !address_waiters_.empty()) wake_address_requests();
+            }, {}, {}, true);
+        }
+    }
+
+    void trace_return_credit(const char* event, Route route, Address addr, CreditPool::Ticket ticket) const {
+        if (observer_) emit({now_, event, route, addr, ticket.units, ticket.owner, {}, {},
+                             CreditTrace{CreditResource::receiver_bytes, ticket.id, receive_credits_.used()}});
+    }
+
+    CreditPool& address_pool(ReadEndpoint endpoint) {
+        return endpoint == ReadEndpoint::l2_fill ? fill_credits_ : receive_credits_;
+    }
+
+    static CreditResource address_resource(ReadEndpoint endpoint) {
+        return endpoint == ReadEndpoint::l2_fill ? CreditResource::l2_fill_bytes : CreditResource::receiver_bytes;
+    }
+
+    void pump_address_requests() {
+        // Keep the blocked head in place so that smaller newcomers cannot
+        // indefinitely prevent enough receive space from accumulating.
+        auto remaining = address_waiters_.size();
+        while (remaining--) {
+            const auto id = address_waiters_.front();
+            address_waiters_.pop_front();
+            auto found = address_requests_.find(id);
+            if (found == address_requests_.end()) continue;
+            auto& pending = found->second;
+            const auto& request = pending.request;
+            if (pending.stop || pending.next_range == request.valid_ranges.size()) continue;
+
+            const auto& range = request.valid_ranges[pending.next_range];
+            const auto offset = range.address + pending.range_offset;
+            const auto backend = request.backend_address + offset;
+            const auto cap = request.endpoint == ReadEndpoint::l2_fill ?
+                             config_.address_l2_fill_bytes : config_.address_receive_bytes;
+            const auto bytes = std::min({range.bytes - pending.range_offset, cap,
+                                         config_.address_fragment_bytes, page_bytes - backend % page_bytes});
+            AddressFragment part{id, pending.next_fragment, {request.logical_address + offset, bytes},
+                                 {backend, bytes}, backend, request.identity};
+            auto& pool = address_pool(request.endpoint);
+            const auto credit = pool.reserve(bytes, id);
+            if (!credit) {
+                if (!pending.blocked) {
+                    pending.blocked = true;
+                    trace_address("address_wait", request.route, part);
+                }
+                address_waiters_.push_front(id);
+                break;
+            }
+            pending.blocked = false;
+            pending.submitted += bytes;
+            pending.range_offset += bytes;
+            if (pending.range_offset == range.bytes) {
+                ++pending.next_range;
+                pending.range_offset = 0;
+            }
+            ++pending.next_fragment;
+            ++pending.in_flight;
+            if (pending.next_range < request.valid_ranges.size()) {
+                address_waiters_.push_back(id);
+                ++remaining;
+            }
+            trace_address("address_accept", request.route, part,
+                          CreditTrace{address_resource(request.endpoint), credit->id, pool.used()});
+            start_address_fragment(request, part, *credit);
+        }
+    }
+
+    void trace_address(const char* event, Route route, const AddressFragment& part,
+                       std::optional<CreditTrace> credit = {}) const {
+        if (observer_)
+            emit({now_, event, route, part.backend.address, part.backend.bytes, part.request_id,
+                  part.replica, part, credit, FragmentRef{part.request_id, part.fragment_id}});
+    }
+
+    void start_address_fragment(const AddressRequest& request, AddressFragment part, CreditPool::Ticket credit) {
+        const auto complete = [this, part, credit](Time at, bool ok, std::optional<ReplicaLocation> replica) {
+            auto delivered = part;
+            delivered.replica = replica;
+            if (replica) delivered.physical_address = replica->target_page + part.backend.address - replica->source_page;
+            finish_address_fragment(at, delivered, credit, ok);
+        };
+        const auto finish_hbm = [complete](Time at, bool ok) { complete(at, ok, {}); };
+        const FragmentRef link{part.request_id, part.fragment_id};
+        if (request.operation == AccessOperation::write) {
+            write_local(part.backend.address, part.backend.bytes, finish_hbm, link);
+        } else if (request.route == Route::hbm) {
+            read_hbm(part.backend.address, part.backend.bytes, finish_hbm, link, request.endpoint);
+        } else {
+            admit_or_wait({request.route, part.backend.address, part.backend.bytes, complete, false, false, link,
+                           request.endpoint});
+            pump();
+        }
+    }
+
+    void finish_address_fragment(Time at, AddressFragment part, CreditPool::Ticket credit, bool ok) {
+        schedule(at, EventPhase::notify, [this, part, credit, ok] {
+            auto& pending = address_requests_.at(part.request_id);
+            const auto route = pending.request.route;
+            if (!pending.stop) {
+                if (ok) {
+                    trace_address(pending.request.operation == AccessOperation::read &&
+                                      pending.request.endpoint == ReadEndpoint::l2_fill
+                                      ? "address_l2_fill" : "address_deliver", route, part);
+                    pending.deliver(part, now_);
+                } else {
+                    pending.stop = RequestStatus::failed;
+                    trace_address("address_error", route, part);
+                }
+            } else {
+                trace_address("address_drained", route, part);
+            }
+            --pending.in_flight;
+            const auto endpoint = pending.request.endpoint;
+            auto& pool = address_pool(endpoint);
+            pool.release(credit);
+            trace_address("address_release", route, part,
+                          CreditTrace{address_resource(endpoint), credit.id, pool.used()});
+            finish_address_request(part.request_id);
+            if (!address_waiters_.empty() || !l2_returns_.empty()) wake_address_requests();
+        });
+    }
+
+    void finish_address_request(std::uint64_t id) {
+        const auto found = address_requests_.find(id);
+        if (found == address_requests_.end()) return;
+        const auto& pending = found->second;
+        if (pending.in_flight ||
+            (!pending.stop && pending.next_range != pending.request.valid_ranges.size())) return;
+        auto completed = address_requests_.extract(found);
+        auto& result = completed.mapped();
+        const auto status = result.stop.value_or(RequestStatus::completed);
+        const auto* event = status == RequestStatus::completed ? "address_done" :
+                            status == RequestStatus::failed ? "address_failed" : "address_cancelled";
+        trace(event, result.request.route, result.request.backend_address, result.submitted, id);
+        result.done(now_, status);
+    }
+
+    void read_hbm(Address address, Address bytes, Done done, std::optional<FragmentRef> link = {},
+                  ReadEndpoint endpoint = ReadEndpoint::gpu_receiver) {
         if (!dirty_writes_.empty()) {
             auto write = dirty_writes_.lower_bound(address - address % l2_sector_bytes);
             if (write != dirty_writes_.end() && write->first < address + bytes) {
                 ++counters_.hbm_l2_writeback_read_deferrals;
-                write->second.waiters.push_back([this, address, bytes, done = std::move(done)]() mutable {
-                    read_hbm(address, bytes, std::move(done));
+                write->second.waiters.push_back([this, address, bytes, done = std::move(done), link, endpoint]() mutable {
+                    read_hbm(address, bytes, std::move(done), link, endpoint);
                 });
                 return;
             }
         }
         counters_.hbm_local_read += bytes;
-        enqueue_hbm(Direction::read, Route::hbm, address, bytes, [this, address, bytes, done = std::move(done)] {
-            return_to_gpu(Route::hbm, address, bytes, done);
-        }, {}, {}, true);
+        enqueue_hbm(Direction::read, Route::hbm, address, bytes,
+                    [this, address, bytes, done = std::move(done), link, endpoint] {
+            if (endpoint == ReadEndpoint::l2_fill) done(now_, true);
+            else return_to_gpu(Route::hbm, address, bytes, done, {}, link);
+        }, {}, {}, true, link);
     }
 
     bool advance_one(Time deadline) {
-        const auto next = events_.empty() ? no_deadline : events_.top().time;
-        // 设备推进受下一外层事件与截止时刻约束。
-        if (!accepted_.empty()) collect(std::min(deadline, next));
-        if (events_.empty() || events_.top().time > deadline) return false;
-        const auto time = events_.top().time;
+        const auto outer = events_.empty() ? no_deadline : events_.top().order.time;
+        auto retry = device_busy_ && !retry_scheduled_ ? device_->retry_at() : std::optional<Time>{};
+        if (retry && (*retry < now_ || *retry == no_deadline))
+            throw std::logic_error("Device retry outside the host event interval");
+        if (retry && last_retry_ == retry) retry.reset();
+        const auto bound = std::min({deadline, outer, retry.value_or(no_deadline)});
+        const auto completion = !accepted_.empty() || (retry && *retry == bound) ? collect(bound) : no_deadline;
+        if (retry && *retry == bound && completion >= bound) {
+            retry_scheduled_ = true;
+            schedule(bound, EventPhase::notify, [this] {
+                retry_scheduled_ = false;
+                if (!device_busy_) return;
+                last_retry_ = now_;
+                device_busy_ = false;
+                pump();
+            });
+        }
+        if (events_.empty() || events_.top().order.time > deadline) return false;
+        last_event_ = events_.top().order;
         auto action = std::move(events_.top().action);
         events_.pop();
-        now_ = time;
+        now_ = last_event_->time;
+        advance_limit_ = deadline;
         action();
         return true;
     }
@@ -498,26 +811,44 @@ private:
         require_range(address, bytes, std::prev(source)->second.valid_end);
     }
 
+    void emit(TraceEvent event) const {
+        if (last_event_ && event.time == last_event_->time) {
+            event.round = last_event_->round;
+            event.phase = last_event_->phase;
+        }
+        observer_(event);
+    }
+
     void trace(const char* name, Route route, Address address, Address bytes, std::uint64_t id = 0,
-               std::optional<ReplicaLocation> replica = {}) const {
-        if (observer_) observer_({now_, name, route, address, bytes, id, replica});
+               std::optional<ReplicaLocation> replica = {}, std::optional<FragmentRef> link = {}) const {
+        if (observer_) emit({now_, name, route, address, bytes, id, replica, {}, {}, link});
     }
 
     void enqueue(Port& port, Route route, Address address, Address bytes, std::function<void()> done,
-                 std::function<bool()> background = {}, std::optional<ReplicaLocation> replica = {}) {
-        port.queue.push_back({route, address, bytes, std::move(done), std::move(background), replica});
-        start(port);
+                 std::function<bool()> background = {}, std::optional<ReplicaLocation> replica = {},
+                 std::optional<FragmentRef> link = {}) {
+        port.queue.push_back({route, address, bytes, std::move(done), std::move(background), replica, link});
+        wake_port(port);
     }
 
     void enqueue_hbm(Direction direction, Route route, Address address, Address bytes, std::function<void()> done,
                      std::function<bool()> background = {}, std::optional<ReplicaLocation> replica = {},
-                     bool gpu_read = false) {
+                     bool gpu_read = false, std::optional<FragmentRef> link = {}) {
+        if (observer_) {
+            const auto id = ++offer_trace_id_;
+            trace(direction == Direction::read ? "hbm_offer_read" : "hbm_offer_write",
+                  route, address, bytes, id);
+            done = [this, route, address, bytes, id, complete = std::move(done)] {
+                trace("hbm_offer_done",route,address,bytes,id);
+                if (complete) complete();
+            };
+        }
         if (topology_) {
-            topology_->enqueue(direction, route, address, bytes, std::move(done), std::move(background), replica, gpu_read);
+            topology_->enqueue(direction, route, address, bytes, std::move(done), std::move(background), replica, gpu_read, link);
             return;
         }
         if (hbm_channels_.empty()) {
-            enqueue(hbm_, route, address, bytes, std::move(done), std::move(background), replica);
+            enqueue(hbm_, route, address, bytes, std::move(done), std::move(background), replica, link);
             return;
         }
         const auto stripe = config_.hbm_channels->stripe_bytes;
@@ -543,9 +874,20 @@ private:
         for (unsigned i = 0; i < groups; ++i) {
             if (!group_bytes[i]) continue;
             auto& channel = hbm_channels_[i];
-            channel.queues[static_cast<unsigned>(direction)].push_back(
-                {order, {route, address, group_bytes[i], arrived, background, replica}});
-            start_channel(channel);
+            const auto index = static_cast<unsigned>(direction);
+            auto& queue = channel.queues[index];
+            ChannelTransfer request{order, {route, address, group_bytes[i], arrived, background, replica, link}};
+            const auto limit = config_.hbm_channels->queue_entries_per_direction;
+            if (limit && queue.size() >= limit) {
+                channel.upstream[index].push_back(std::move(request));
+                ++counters_.fast_hbm_queue_stalls;
+            } else {
+                queue.push_back(std::move(request));
+                auto& peak = direction == Direction::read ? counters_.peak_fast_hbm_read_queue
+                                                           : counters_.peak_fast_hbm_write_queue;
+                peak = std::max(peak, unsigned(queue.size()));
+            }
+            wake_port(channel.port);
         }
     }
 
@@ -576,19 +918,52 @@ private:
                                                             : config_.hbm_channels->write_to_read;
             if (now_ - channel.last_wire_end < turn) {
                 channel.turn_wakeup = true;
-                schedule(add_time(channel.last_wire_end, turn), [this, &channel] {
+                schedule(add_time(channel.last_wire_end, turn), EventPhase::arbitrate, [this, &channel] {
                     channel.turn_wakeup = false;
                     start_channel(channel);
                 });
                 return;
             }
         }
-        auto request = std::move(next->transfer);
-        channel.queues[*selected].erase(next);
+        auto& queue = channel.queues[*selected];
+        auto& upstream = channel.upstream[*selected];
+        auto selected_request = std::move(*next);
+        queue.erase(next);
+        auto request = std::move(selected_request.transfer);
+        const auto quantum = config_.hbm_channels->service_quantum_bytes;
+        if (quantum && request.bytes > quantum) {
+            auto grant = request;
+            grant.bytes = quantum;
+            // The grouped transfer publishes once, after all grants have arrived.
+            grant.done = {};
+            request.bytes -= quantum;
+            ChannelTransfer remainder{hbm_arrival_order_++, std::move(request)};
+            if (upstream.empty()) queue.push_back(std::move(remainder));
+            else upstream.push_back(std::move(remainder));
+            request = std::move(grant);
+        }
+        const auto depth = config_.hbm_channels->queue_entries_per_direction;
+        if (!upstream.empty() && queue.size() < depth) {
+            queue.push_back(std::move(upstream.front()));
+            upstream.pop_front();
+        }
+        ++counters_.fast_hbm_service_grants;
+        if (channel.last_direction && direction != *channel.last_direction)
+            ++counters_.fast_hbm_direction_switches;
         channel.last_direction = direction;
         channel.last_wire_end = add_time(now_, transfer_time(request.bytes, port.timing.bytes_per_ns));
         port.queue.push_back(std::move(request));
         start(port);
+    }
+
+    void wake_port(Port& port) {
+        if (port.wake_scheduled) return;
+        port.wake_scheduled = true;
+        schedule(now_, EventPhase::arbitrate, [this, &port] {
+            port.wake_scheduled = false;
+            start(port);
+            if (port.wake) port.wake();
+        });
     }
 
     void start(Port& port) {
@@ -601,50 +976,53 @@ private:
         port.queue.erase(next);
         port.busy = true;
         const auto finish = add_time(now_, transfer_time(request.bytes, port.timing.bytes_per_ns));
-        trace(port.service_start, request.route, request.address, request.bytes, port.trace_id, request.replica);
+        trace(port.service_start, request.route, request.address, request.bytes, port.trace_id, request.replica, request.link);
         auto wire_complete = [this, &port, route = request.route, address = request.address,
-                              bytes = request.bytes, replica = request.replica] {
-            trace(port.service_end, route, address, bytes, port.trace_id, replica);
+                              bytes = request.bytes, replica = request.replica, link = request.link] {
+            trace(port.service_end, route, address, bytes, port.trace_id, replica, link);
             port.busy = false;
-            start(port);
-            if (port.wake) port.wake();
+            wake_port(port);
         };
         if (limit) ++port.in_flight;
+        const bool needs_arrival = limit || request.done;
         auto arrive = [this, &port, limit, done = std::move(request.done)] {
             if (limit) {
                 --port.in_flight;
             }
-            done();
-            if (limit) {
-                start(port);
-                if (port.wake) port.wake();
-            }
+            if (done) done();
+            if (limit) wake_port(port);
         };
         // 无传播延时时，串行端口释放与接收方就绪在同一事件内按原顺序处理。
         ++counters_.port_transfers;
         ++counters_.port_events;
-        if (!port.timing.propagation) {
-            schedule(finish, [wire = std::move(wire_complete), arrive = std::move(arrive)] {
+        if (!needs_arrival) {
+            schedule(finish, EventPhase::publish, std::move(wire_complete));
+        } else if (!port.timing.propagation) {
+            schedule(finish, EventPhase::publish, [wire = std::move(wire_complete), arrive = std::move(arrive)] {
                 wire();
                 arrive();
             });
         } else {
             ++counters_.port_events;
-            schedule(finish, std::move(wire_complete));
-            schedule(add_time(finish, port.timing.propagation), std::move(arrive));
+            schedule(finish, EventPhase::publish, std::move(wire_complete));
+            schedule(add_time(finish, port.timing.propagation), EventPhase::publish, std::move(arrive));
         }
     }
 
     void return_to_gpu(Route route, Address address, Address bytes, Done done,
-                       std::optional<ReplicaLocation> replica = {}) {
+                       std::optional<ReplicaLocation> replica = {}, std::optional<FragmentRef> link = {},
+                       bool l2_return = false) {
         counters_.gpu_return += bytes;
-        auto ready = [this, route, address, bytes, done = std::move(done), replica] {
-            trace("gpu_data_ready", route, address, bytes, 0, replica);
-            done(now_, true);
+        auto ready = [this, route, address, bytes, done = std::move(done), replica, link] {
+            trace("gpu_data_ready", route, address, bytes, 0, replica, link);
+            schedule(now_, EventPhase::notify, [this, done] { done(now_, true); });
         };
-        if (route != Route::direct && config_.hbm_topology && config_.hbm_topology->effective_read_service)
-            schedule(now_, std::move(ready));
-        else enqueue(gpu_, route, address, bytes, std::move(ready), {}, replica);
+        if ((!l2_return && route != Route::direct && config_.hbm_topology &&
+             config_.hbm_topology->effective_read_service) ||
+            ((l2_return || link) && !gpu_.timing.bytes_per_ns && !gpu_.timing.propagation &&
+              !gpu_.timing.max_in_flight))
+            ready();
+        else enqueue(gpu_, route, address, bytes, std::move(ready), {}, replica, link);
     }
 
     Replicas& replicas(Route route) { return route == Route::staged ? hbm_pages_ : lhb_pages_; }
@@ -719,13 +1097,15 @@ private:
         const auto target = location.target_page + (part.address - location.source_page);
         const auto route = part.route;
         const auto bytes = part.bytes;
+        const auto link = part.link;
         const auto ready = [this, part = std::move(part), location] {
-            return_to_gpu(part.route, part.address, part.bytes,
-                          [done = part.done, location](Time at, bool ok) { done(at, ok, location); }, location);
+            if (part.endpoint == ReadEndpoint::l2_fill) part.done(now_, true, location);
+            else return_to_gpu(part.route, part.address, part.bytes,
+                               [done = part.done, location](Time at, bool ok) { done(at, ok, location); }, location, part.link);
             release_replica(part.route, part.page());
         };
-        if (staged) enqueue_hbm(Direction::read, route, target, bytes, ready, {}, location);
-        else enqueue(sram_, route, target, bytes, ready, {}, location);
+        if (staged) enqueue_hbm(Direction::read, route, target, bytes, ready, {}, location, false, link);
+        else enqueue(sram_, route, target, bytes, ready, {}, location, link);
     }
 
     void release_replica(Route route, Address page) {
@@ -744,6 +1124,8 @@ private:
         const auto existing = pool.find(page);
         if (existing != pool.end()) {
             auto& replica = existing->second;
+            if (part.link) trace("address_page_attach", part.route, page, page_bytes,
+                                 0, replica.location, part.link);
             if (!part.prepare_only && !replica.required) {
                 replica.required = true;
                 if (replica.prefetched) {
@@ -762,13 +1144,33 @@ private:
         }
         const auto flight = flights_.find(page);
         const auto returning = returning_.find(page);
-        // 各目标独立预留空间，已有在途页共用一次设备读。
-        if ((flight == flights_.end() && returning == returning_.end() &&
-             flights_.size() == config_.device_credits) ||
+        const bool fresh = flight == flights_.end() && returning == returning_.end();
+        if ((fresh && flights_.size() >= config_.device_credits) ||
             (part.route == Route::staged && config_.rx_capacity - rx_used_ < page_bytes) ||
-            !reserve_replica(part.route, page)) {
-            return false;
+            (pool.size() == page_limit(part.route) && evictable(part.route).empty())) return false;
+
+        std::optional<CreditPool::Ticket> accepted;
+        if (fresh && config_.sdk_accept_before_eviction) {
+            if (device_busy_ || !device_credits_.available()) return false;
+            const auto ticket = *device_credits_.reserve(1, new_request_id());
+            const auto status = device_->submit(ticket.owner, page, now_);
+            if (status != Submit::accepted) device_credits_.release(ticket);
+            if (wait_for_device(status)) return false;
+            if (status == Submit::rejected) {
+                const auto route = part.route;
+                schedule(now_, EventPhase::publish, [this, page, route, id = ticket.owner, done = std::move(part.done)] {
+                    ++counters_.sdk_failures;
+                    trace("sdk_failure", route, page, page_bytes, id);
+                    done(now_, false, {});
+                });
+                return true;
+            }
+            accepted = ticket;
         }
+        // Between checking the candidate and SDK acceptance no event runs.
+        // Only now may the previous valid replica be evicted.
+        if (!reserve_replica(part.route, page))
+            throw std::logic_error("Hybrid replica reservation changed during admission");
         auto& entry = pool.at(page);
         entry.required = !part.prepare_only;
         entry.prefetched = part.speculative;
@@ -779,9 +1181,13 @@ private:
             ++counters_.page_merges;
             returning->second.push_back(part.route);
         } else {
-            flights_.emplace(page, Flight{next_request_id_++, {part.route}});
+            const auto id = accepted ? accepted->owner : new_request_id();
+            flights_.emplace(page, Flight{id, {part.route}, bool(accepted)});
+            if (accepted) account_read_accept(page, part.route, *accepted);
             update_shared_waiters(page);
         }
+        if (part.link) trace("address_page_attach", part.route, page, page_bytes,
+                             0, entry.location, part.link);
         entry.waiting.push_back(std::move(part));
         return true;
     }
@@ -792,7 +1198,7 @@ private:
         auto& queue = pending(route);
         auto it = queue.pages.find(page);
         if (it == queue.pages.end()) {
-            if (admit(part)) return;
+            if ((!config_.sdk_accept_before_eviction || replicas(route).count(page)) && admit(part)) return;
             const bool shared = flights_.count(page) || returning_.count(page);
             it = queue.pages.emplace(page, WaitingPage{next_wait_order_++, part.prepare_only, shared, {}}).first;
             auto& waiter = it->second;
@@ -811,7 +1217,7 @@ private:
             }
         }
         ++counters_.capacity_stalls;
-        trace("page_wait", route, page, page_bytes);
+        trace("page_wait", route, page, page_bytes, 0, {}, part.link);
         it->second.parts.push_back(std::move(part));
     }
 
@@ -834,7 +1240,8 @@ private:
     }
 
     std::optional<std::pair<Route, WaitKey>> next_waiter() {
-        const bool has_device_credit = flights_.size() < config_.device_credits;
+        const bool has_device_credit = flights_.size() < config_.device_credits &&
+            (!config_.sdk_accept_before_eviction || (!device_busy_ && device_credits_.available()));
         std::optional<std::pair<Route, WaitKey>> next;
         for (const auto route : {Route::staged, Route::direct}) {
             auto& queue = pending(route);
@@ -852,7 +1259,16 @@ private:
     }
 
     void pump() {
-        // 每次只检查可用资源对应队列的队首，同页等待者一起准入。
+        if (page_pump_pending_) return;
+        page_pump_pending_ = true;
+        schedule(now_, EventPhase::arbitrate, [this] {
+            page_pump_pending_ = false;
+            pump_pages();
+        });
+    }
+
+    void pump_pages() {
+        // 同页等待者在一次仲裁中准入。
         while (const auto next = next_waiter()) {
             const auto route = next->first;
             const auto page = std::get<2>(next->second);
@@ -861,16 +1277,24 @@ private:
             auto& waiter = entry.mapped();
             queue.by_order[waiter.shared].erase(next->second);
             if (!waiter.preparation_only) --queue.demand_pages;
+            if (!admit(waiter.parts.front())) {
+                if (!device_busy_ || !config_.sdk_accept_before_eviction)
+                    throw std::logic_error("Ready Hybrid page could not be admitted");
+                if (!waiter.preparation_only) ++queue.demand_pages;
+                queue.by_order[waiter.shared].insert(waiter.key(page));
+                queue.pages.insert(std::move(entry));
+                continue;
+            }
             ++counters_.pending_page_admissions;
-            for (auto& part : waiter.parts) {
-                if (!admit(part)) throw std::logic_error("Ready Hybrid page could not be admitted");
+            for (std::size_t i = 1; i < waiter.parts.size(); ++i) {
+                if (!admit(waiter.parts[i])) admit_or_wait(std::move(waiter.parts[i]));
             }
         }
         submit_queued();
     }
 
     void submit_queued() {
-        if (device_busy_ || accepted_.size() >= config_.device_credits) return;
+        if (device_busy_ || !device_credits_.available()) return;
         if (accepted_.size() - accepted_writes_ < flights_.size()) submit_reads();
         submit_writes();
     }
@@ -883,34 +1307,32 @@ private:
         // 先提交必需读，同级按页的准入顺序。尚未接收时，同页必需读可提升优先级。
         std::sort(queued.begin(), queued.end());
         for (const auto& [priority, id, page] : queued) {
-            if (accepted_.size() >= config_.device_credits) break;
+            if (!device_credits_.available()) break;
             auto& flight = flights_.at(page);
+            const auto ticket = *device_credits_.reserve(1, id);
             const auto status = device_->submit(id, page, now_);
+            if (status != Submit::accepted) device_credits_.release(ticket);
             if (wait_for_device(status)) break;
             if (status != Submit::accepted) {
-                schedule(now_, [this, page] { finish_device(page, false); });
+                schedule(now_, EventPhase::publish, [this, page] { finish_device(page, false); });
                 flight.accepted = true;
                 continue;
             }
             flight.accepted = true;
-            accepted_.emplace(id, AcceptedRequest{page, false});
-            ++counters_.hbf_submitted;
-            counters_.peak_device_reads = std::max(counters_.peak_device_reads,
-                                                   static_cast<std::uint32_t>(accepted_.size() - accepted_writes_));
-            trace("sdk_accept", flight.targets.front(), page, page_bytes, id);
+            account_read_accept(page, flight.targets.front(), ticket);
         }
+    }
+
+    void account_read_accept(Address page, Route route, CreditPool::Ticket ticket) {
+        accepted_.emplace(ticket.owner, AcceptedRequest{page, false, ticket});
+        ++counters_.hbf_submitted;
+        counters_.peak_device_reads = std::max(counters_.peak_device_reads,
+                                               static_cast<std::uint32_t>(accepted_.size() - accepted_writes_));
+        trace_sdk_credit("sdk_accept", route, page, ticket);
     }
 
     bool wait_for_device(Submit status) {
         if (status != Submit::busy) return false;
-        if (accepted_.empty()) {
-            const auto retry = device_->retry_at();
-            if (!retry) return false;
-            schedule(*retry, [this] {
-                device_busy_ = false;
-                pump();
-            });
-        }
         ++counters_.sdk_busy;
         device_busy_ = true;
         return true;
@@ -939,7 +1361,7 @@ private:
                     trace("tx_read", Route::hbm, slot, page_bytes);
                     enqueue_tx(Direction::read, slot, [this, target] {
                         ready_tx_.push_back(target);
-                        submit_queued();
+                        pump();
                     });
                 });
             });
@@ -947,20 +1369,22 @@ private:
     }
 
     void submit_writes() {
-        while (!device_busy_ && !ready_tx_.empty() && accepted_.size() < config_.device_credits) {
+        while (!device_busy_ && !ready_tx_.empty() && device_credits_.available()) {
             const auto target = ready_tx_.front();
-            const auto id = next_request_id_++;
+            const auto id = new_request_id();
+            const auto ticket = *device_credits_.reserve(1, id);
             const auto status = device_->submit_write(id, target, now_);
+            if (status != Submit::accepted) device_credits_.release(ticket);
             if (wait_for_device(status)) break;
             ready_tx_.pop_front();
             if (status != Submit::accepted) {
-                schedule(now_, [this, target, id] { finish_writeback(target, id, false); });
+                schedule(now_, EventPhase::publish, [this, target, id] { finish_writeback(target, id, false); });
                 continue;
             }
-            accepted_.emplace(id, AcceptedRequest{target, true});
+            accepted_.emplace(id, AcceptedRequest{target, true, ticket});
             ++accepted_writes_;
             ++counters_.hbf_write_submitted;
-            trace("sdk_write_accept", Route::hbm, target, page_bytes, id);
+            trace_sdk_credit("sdk_write_accept", Route::hbm, target, ticket);
         }
     }
 
@@ -975,23 +1399,41 @@ private:
         start_writebacks();
         pump();
         wake_resources();
-        write.mapped().done(now_, ok);
+        schedule(now_, EventPhase::notify, [this, done = std::move(write.mapped().done), ok] { done(now_, ok); });
     }
 
-    void collect(Time bound) {
-        for (const auto& complete : device_->advance(bound)) {
-            if (complete.time < now_ || complete.time > bound) {
+    void trace_sdk_credit(const char* event, Route route, Address page, CreditPool::Ticket ticket) const {
+        if (observer_) emit({now_, event, route, page, page_bytes, ticket.owner, {}, {},
+                                  CreditTrace{CreditResource::sdk_transactions, ticket.id, device_credits_.used()}});
+    }
+
+    Time collect(Time bound) {
+        auto completions = device_->advance(bound);
+        std::sort(completions.begin(), completions.end(), [](auto a, auto b) {
+            return std::tie(a.time, a.id) < std::tie(b.time, b.id);
+        });
+        for (const auto complete : completions) {
+            if (complete.time < now_ || complete.time > bound || complete.time == no_deadline) {
                 throw std::logic_error("Device completion outside the host event interval");
             }
-            const auto accepted = accepted_.extract(complete.id);
-            if (accepted.empty()) throw std::logic_error("Completion of unknown Hybrid device request");
-            const auto request = accepted.mapped();
-            if (request.write) --accepted_writes_;
-            schedule(complete.time, [this, request, complete] {
-                if (request.write) finish_writeback(request.page, complete.id, complete.ok);
-                else finish_device(request.page, complete.ok);
+            schedule(complete.time, EventPhase::publish, [this, complete] {
+                const auto accepted = accepted_.extract(complete.id);
+                if (accepted.empty()) throw std::logic_error("Completion of unknown Hybrid device request");
+                const auto request = accepted.mapped();
+                device_credits_.release(request.credit);
+                trace_sdk_credit("sdk_credit_release",
+                                 request.write ? Route::hbm : flights_.at(request.page).targets.front(),
+                                 request.page, request.credit);
+                last_retry_.reset();
+                if (request.write) {
+                    --accepted_writes_;
+                    finish_writeback(request.page, complete.id, complete.ok);
+                } else {
+                    finish_device(request.page, complete.ok);
+                }
             });
         }
+        return completions.empty() ? no_deadline : completions.front().time;
     }
 
     void finish_device(Address page, bool ok) {
@@ -1105,8 +1547,17 @@ private:
     ReplicaEvicted replica_evicted_;
     std::function<void()> resource_wakeup_;
     bool wakeup_pending_ = false;
+    bool page_pump_pending_ = false;
     Counters counters_;
+    CreditPool receive_credits_;
+    CreditPool fill_credits_;
+    CreditPool device_credits_;
+    std::deque<L2Return> l2_returns_;
+    std::map<std::uint64_t, PendingAddress> address_requests_;
+    std::deque<std::uint64_t> address_waiters_;
+    bool address_pump_pending_ = false;
     Time now_ = 0;
+    Time advance_limit_ = no_deadline;
     std::uint64_t sequence_ = 0;
     std::uint64_t use_sequence_ = 0;
     std::uint64_t next_request_id_ = 1;
@@ -1116,6 +1567,9 @@ private:
     Address tx_used_ = 0;
     std::size_t accepted_writes_ = 0;
     bool device_busy_ = false;
+    bool retry_scheduled_ = false;
+    std::optional<Time> last_retry_;
+    std::optional<EventOrder> last_event_;
     // 本地 HBM 与副本共用 HBM 端口，LHB 与中转区共用 SRAM 端口。
     struct DirtyWrite {
         unsigned pending = 0;
@@ -1123,6 +1577,7 @@ private:
     };
     std::map<Address, DirtyWrite> dirty_writes_;
     Port hbm_, sram_, gpu_, rx_, hbf_return_;
+    std::uint64_t offer_trace_id_ = 0;
     std::uint64_t hbm_arrival_order_ = 0;
     std::vector<HbmChannel> hbm_channels_;
     std::optional<HbmTopology> topology_;
@@ -1147,6 +1602,13 @@ void Memory::register_source(Address base, Address bytes) { impl_->register_sour
 void Memory::read(Route route, Address address, Address bytes, Done done) {
     impl_->read(route, address, bytes, std::move(done));
 }
+std::uint64_t Memory::submit(AddressRequest request, AddressDelivery deliver, AddressDone done) {
+    return impl_->submit(request, std::move(deliver), std::move(done));
+}
+bool Memory::cancel(std::uint64_t request) { return impl_->cancel(request); }
+void Memory::return_from_l2(Route route, Address address, Address bytes, Done done) {
+    impl_->return_from_l2(route, address, bytes, std::move(done));
+}
 void Memory::read_ranges(Route route, std::vector<ReadSpan> ranges, ReadDone done, ReadFragment fragment) {
     impl_->read_ranges(route, std::move(ranges), std::move(done), std::move(fragment));
 }
@@ -1160,15 +1622,24 @@ void Memory::prepare_staged(Address page, Done ready) { impl_->prepare_staged(pa
 Prefetch Memory::try_prefetch(Route route, Address page, Done ready) {
     return impl_->try_prefetch(route, page, std::move(ready));
 }
+void Memory::replay_local_hbm_offer(AccessOperation operation, Address address, Address bytes, Done done) {
+    impl_->replay_local_hbm_offer(operation,address,bytes,std::move(done));
+}
+
 void Memory::write_local(Address address, Address bytes, Done done) {
     impl_->write_local(address, bytes, std::move(done));
 }
 
-void Memory::write_l2_sector(Address address) { impl_->write_l2_sector(address); }
+void Memory::write_l2_sector(Address address, Done done) {
+    impl_->write_l2_sector(address, std::move(done));
+}
 void Memory::writeback_page(Address hbm_source, Address hbf_target, Done done) {
     impl_->writeback_page(hbm_source, hbf_target, std::move(done));
 }
 void Memory::schedule(Time at, std::function<void()> action) { impl_->schedule(at, std::move(action)); }
+void Memory::schedule(Time at, EventPhase phase, std::function<void()> action) {
+    impl_->schedule(at, phase, std::move(action));
+}
 void Memory::run(Time deadline) { impl_->run(deadline); }
 void Memory::run_until(const std::function<bool()>& completed) { impl_->run_until(completed); }
 Time Memory::now() const { return impl_->now(); }

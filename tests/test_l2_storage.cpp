@@ -164,8 +164,97 @@ void slice_return_queues() {
                    [&, i](double at) { completion[i] = at; }, 1, 0);
     supply.drain();
     check(completion == std::array<double, 3>{33, 65, 33} && traffic.hit == 96 &&
-          !supply.counters().hbm_local_read && cache.peak_slice_return_bytes() == 64 &&
+          !supply.counters().hbm_local_read && cache.max_slice_return_service_bytes() == 64 &&
           cache.slice_return_wait_ns() == 32, "Slice return streams did not share and overlap as expected");
+}
+
+void peer_copy_visibility(bool sliced) {
+    GpuReplaySupply supply(config(), nullptr, Route::hbm, 0, 0, {});
+    GpuL2 cache(40ULL << 20, 1, 80, supply, false, false, true, slice_geometry(), 100, false, {{}, sliced});
+    cache.set_replication(GpuL2Replication::peer_hits);
+    cache.prime({Route::hbm, 0, 32});
+    GpuCacheStats traffic{};
+    std::array<double, 3> completion{};
+    const auto read = [&](unsigned index) {
+        cache.read({Route::hbm, 0, 32}, false, traffic,
+                   [&, index](double at) { completion[index] = at; }, 1, 1);
+    };
+    read(0);
+    const double service = sliced ? 32 : 0.4;
+    supply.schedule(2, [&](double) { read(1); });
+    supply.schedule(101 + service, [&](double) { read(2); });
+    supply.drain();
+    check(completion[0] == 101 + service && completion[1] >= 103 + service &&
+          completion[2] < 103 + 2 * service && traffic.remote_hit_sectors == 2 && traffic.hit == 96 &&
+          !supply.counters().hbm_local_read,
+          "A peer copy was visible before data delivery or unavailable after it");
+}
+
+void partial_peer_copy_invalidation() {
+    GpuReplaySupply supply(config(), nullptr, Route::hbm, 0, 0, {});
+    GpuL2 cache(40ULL << 20, 1, 80, supply, false, false, true, slice_geometry(), 100, false, {{}, true});
+    cache.set_replication(GpuL2Replication::peer_hits);
+    cache.prime({Route::hbm, 0, 32});
+    GpuCacheStats old_read{}, preserved{}, replaced{};
+    double old_done = 0;
+    cache.read({Route::hbm, 0, 32}, false, old_read, [&](double at) { old_done = at; }, 1, 1);
+    supply.schedule(10, [&](double) {
+        cache.discard(0, 16);
+        cache.prime({Route::hbm, 0, 16});
+    });
+    supply.schedule(134, [&](double) {
+        cache.read({Route::hbm, 16, 16}, false, preserved, [](double) {}, 1, 1);
+        cache.read({Route::hbm, 0, 16}, false, replaced, [](double) {}, 1, 1);
+    });
+    supply.drain();
+    check(old_done == 133 && preserved.hit == 16 && preserved.remote_hit_sectors == 0 &&
+          replaced.hit == 16 && replaced.remote_hit_sectors == 1 && !supply.counters().hbm_local_read,
+          "A delayed peer response reinstalled overwritten bytes or discarded unrelated bytes");
+}
+
+void mixed_slice_return() {
+    auto settings = config();
+    settings.hbm.propagation = 100 * fs_per_ns;
+    GpuReplaySupply supply(settings, nullptr, Route::hbm, 0, 0, {});
+    GpuL2 cache(40ULL << 20, 1, 80, supply, false, false, true, slice_geometry(), 0, false, {{}, true});
+    cache.prime({Route::hbm, 0, 160});
+    GpuCacheStats traffic{};
+    double mixed = 0, later_hit = 0, merged = 0;
+    cache.read({Route::hbm, 0, 32, 2, 256}, false, traffic, [&](double at) { mixed = at; }, 1, 0);
+    supply.schedule(2, [&](double) {
+        cache.read({Route::hbm, 256, 16}, false, traffic, [&](double at) { merged = at; }, 1, 0);
+    });
+    supply.schedule(104, [&](double) {
+        cache.read({Route::hbm, 128, 32}, false, traffic, [&](double at) { later_hit = at; }, 1, 0);
+    });
+    supply.drain();
+    // Two 32-byte hits on the first Slice. The second serves 32+16 bytes from one fill.
+    check(mixed == 134 && merged == 150 && later_hit == 137 &&
+          traffic.hit == 64 && traffic.misses == 32 && traffic.merged == 16 &&
+          supply.counters().hbm_local_read == 32 && cache.max_slice_return_service_bytes() == 64,
+          "A slow fill blocked an unrelated Slice or charged a merged reader for extra bytes");
+}
+
+void same_tick_precision(Time origin) {
+    GpuReplaySupply supply(config(), nullptr, Route::hbm, 0, 0, {});
+    supply.advance_to(origin);
+    std::vector<Time> observed;
+    supply.schedule(supply.now(), [&](double now) {
+        observed.push_back(supply.now_fs());
+        supply.schedule(now, [&](double) { observed.push_back(supply.now_fs()); });
+    });
+    supply.drain();
+    supply.advance_by(25 * fs_per_ns);
+    supply.schedule(supply.now(), [&](double) { observed.push_back(supply.now_fs()); });
+    supply.drain();
+    check(observed == std::vector<Time>{origin, origin, origin + 25 * fs_per_ns},
+          "Same-tick callbacks moved after translating the simulation clock");
+    try {
+        supply.schedule(supply.now() - 1, [](double) {});
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error("A past event was accepted");
 }
 
 }  // namespace
@@ -179,5 +268,11 @@ int main() {
     independent_read_fragments();
     slice_merge_window();
     slice_return_queues();
-    std::cout << "L2 storage, dirty-sector writeback, slice merge and slice return passed\n";
+    peer_copy_visibility(false);
+    peer_copy_visibility(true);
+    partial_peer_copy_invalidation();
+    mixed_slice_return();
+    same_tick_precision(fs_per_ns);
+    same_tick_precision((Time{1} << 53) + 1);
+    std::cout << "L2 storage, writeback, slice merge and return, peer publication and clock checks passed\n";
 }

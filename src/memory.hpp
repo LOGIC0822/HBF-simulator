@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sim_time.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -10,16 +12,18 @@
 
 namespace hbf_hybrid {
 
-using Time = std::uint64_t;  // femtoseconds
 using Address = std::uint64_t;
-constexpr Time fs_per_ns = 1'000'000;
 constexpr Address page_bytes = 4096;
 constexpr Address l2_sector_bytes = 32;
-constexpr Time no_deadline = std::numeric_limits<Time>::max();
+enum class EventPhase { publish, notify, arbitrate };
 
 enum class Route { hbm, staged, direct };
 enum class Submit { accepted, busy, rejected };
 enum class Prefetch { issued, present, blocked };
+enum class AccessOperation { read, write };
+enum class ReadEndpoint { gpu_receiver, l2_fill };
+enum class RequestStatus { completed, failed, cancelled };
+enum class CreditResource { receiver_bytes, sdk_transactions, l2_fill_bytes };
 
 struct DeviceCompletion {
     std::uint64_t id;
@@ -33,7 +37,7 @@ public:
     virtual Address capacity() const = 0;
     virtual Submit submit(std::uint64_t id, Address page, Time now) = 0;
     virtual Submit submit_write(std::uint64_t, Address, Time) { return Submit::rejected; }
-    // A buffered device can regain capacity after its last host completion.
+    // Next opportunity to retry after Busy. Reading it does not advance the device.
     virtual std::optional<Time> retry_at() { return {}; }
     // 推进到最早的设备完成时刻，最多推进到外层指定的截止时刻。
     virtual std::vector<DeviceCompletion> advance(Time deadline) = 0;
@@ -50,6 +54,8 @@ struct HbmChannelConfig {
     Address stripe_bytes;
     Time read_to_write;
     Time write_to_read;
+    Address service_quantum_bytes = 0;  // Zero serves each grouped span in one grant.
+    unsigned queue_entries_per_direction = 0;  // Zero preserves the legacy unlimited queue.
 };
 
 struct HbmAddressWindow {
@@ -68,6 +74,7 @@ struct HbmTopologyConfig {
     bool credit_until_completion = false;
     bool effective_read_service = false;
     bool write_data_completion = false;
+    unsigned max_contiguous_bursts = 1;
 };
 
 struct Config {
@@ -94,6 +101,11 @@ struct Config {
     bool tx_in_hbm = false;
     std::optional<HbmChannelConfig> hbm_channels{};
     std::optional<HbmTopologyConfig> hbm_topology{};
+    // Bounded GPU receive window for the address request interface.
+    Address address_receive_bytes = page_bytes;
+    Address address_fragment_bytes = page_bytes;
+    bool sdk_accept_before_eviction = false;
+    Address address_l2_fill_bytes = 4ULL << 20;
 };
 
 struct Counters {
@@ -137,8 +149,11 @@ struct Counters {
     std::uint64_t port_transfers = 0;
     std::uint64_t port_events = 0;
     std::uint64_t hbm_read_bursts = 0, hbm_write_bursts = 0, hbm_staged_write_bursts = 0;
+    std::uint64_t hbm_topology_grants = 0;
     std::uint64_t hbm_upstream_wait_bursts = 0, hbm_direction_switches = 0;
     unsigned peak_hbm_read_queue = 0, peak_hbm_write_queue = 0;
+    unsigned peak_fast_hbm_read_queue = 0, peak_fast_hbm_write_queue = 0;
+    Address fast_hbm_queue_stalls = 0, fast_hbm_service_grants = 0, fast_hbm_direction_switches = 0;
     std::uint64_t hbm_credit_wait_intervals = 0;
     Time hbm_gpu_read_wire_fs = 0, hbm_gpu_read_overlaps_staged_fs = 0;
     std::uint64_t hbf_write_submitted = 0;
@@ -161,6 +176,48 @@ struct ReadSpan {
     Address bytes;
 };
 
+struct RequestIdentity {
+    std::uint64_t issuer = 0;
+    std::uint64_t consumer = 0;
+    std::uint64_t allocation = 0;
+    std::uint64_t version = 0;
+};
+
+struct AddressRequest {
+    Route route;
+    AccessOperation operation;
+    // Backend address is local HBM or the immutable HBF source mapping.
+    Address logical_address;
+    Address backend_address;
+    Address bytes;
+    RequestIdentity identity{};
+    // Empty selects the whole range. Otherwise these are ordered, disjoint
+    // effective byte ranges measured from the two base addresses.
+    std::vector<ReadSpan> valid_ranges{};
+    ReadEndpoint endpoint = ReadEndpoint::gpu_receiver;
+};
+
+struct AddressFragment {
+    std::uint64_t request_id;
+    std::uint64_t fragment_id;
+    ReadSpan logical;
+    ReadSpan backend;
+    Address physical_address;
+    RequestIdentity identity;
+    std::optional<ReplicaLocation> replica{};
+};
+
+struct CreditTrace {
+    CreditResource resource;
+    std::uint64_t ticket;
+    std::uint64_t occupied;
+};
+
+struct FragmentRef {
+    std::uint64_t request_id;
+    std::uint64_t fragment_id;
+};
+
 struct TraceEvent {
     Time time;
     const char* event;
@@ -169,6 +226,11 @@ struct TraceEvent {
     Address bytes;
     std::uint64_t request_id;
     std::optional<ReplicaLocation> replica{};
+    std::optional<AddressFragment> fragment{};
+    std::optional<CreditTrace> credit{};
+    std::optional<FragmentRef> link{};
+    unsigned round = 0;
+    EventPhase phase = EventPhase::notify;
 };
 
 class Memory {
@@ -176,6 +238,8 @@ public:
     using Done = std::function<void(Time, bool)>;
     using ReadDone = std::function<void(Time, bool, std::vector<ReplicaLocation>)>;
     using ReadFragment = std::function<void(ReadSpan, Time, bool, std::optional<ReplicaLocation>)>;
+    using AddressDelivery = std::function<void(const AddressFragment&, Time)>;
+    using AddressDone = std::function<void(Time, RequestStatus)>;
     using Observer = std::function<void(const TraceEvent&)>;
     using ReplicaEvicted = std::function<void(ReplicaLocation)>;
 
@@ -188,6 +252,14 @@ public:
     void register_source(Address page_aligned_base, Address valid_bytes);
     // 本地路径使用 HBM 地址，staged 和 direct 使用已登记的 HBF 源地址。
     void read(Route route, Address address, Address bytes, Done done);
+    // Delivery synchronously transfers the fragment into the consumer's
+    // promised destination. Its return releases the receive window.
+    std::uint64_t submit(AddressRequest request, AddressDelivery deliver, AddressDone done);
+    // Stop issuing fragments and drain already accepted work before finishing.
+    bool cancel(std::uint64_t request_id);
+    // A filled cache line or hit competes with GPU bypass traffic on the same
+    // physical port. The consumer already owns the destination for these bytes.
+    void return_from_l2(Route route, Address address, Address bytes, Done done);
     // 同一个消费者的一批范围共用一次准入。返回实际提供数据的副本及代号。
     void read_ranges(Route route, std::vector<ReadSpan> ranges, ReadDone done, ReadFragment fragment = {});
     // 查询当前已发布的副本。结果描述查询时的映射，读取仍由 read 锁定副本。
@@ -202,13 +274,15 @@ public:
     // 只在有空闲资源时预取，不排入无界等待队列，也不因预取驱逐副本。
     Prefetch try_prefetch(Route route, Address page, Done ready);
     void write_local(Address address, Address bytes, Done done);
+    void replay_local_hbm_offer(AccessOperation operation, Address address, Address bytes, Done done);
     // Retire one dirty GPU L2 sector to HBM. Subsequent overlapping local
     // reads wait for the write to become visible.
-    void write_l2_sector(Address address);
+    void write_l2_sector(Address address, Done done = {});
     // Write one aligned HBM page to HBF. The caller prepares the source before
     // submission and keeps it stable through the callback at the device ACK.
     void writeback_page(Address hbm_source, Address hbf_target, Done done);
     void schedule(Time at, std::function<void()> action);
+    void schedule(Time at, EventPhase phase, std::function<void()> action);
     void run(Time deadline = no_deadline);
     // 到达消费者完成点即停止，保留尚未处理的设备与外层事件。
     void run_until(const std::function<bool()>& completed);

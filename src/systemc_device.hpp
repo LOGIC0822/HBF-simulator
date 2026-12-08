@@ -10,6 +10,7 @@ public:
     SystemCDevice();
     ~SystemCDevice() override;
     Address capacity() const override;
+    Time submission_cutoff() const;
     Submit submit(std::uint64_t id, Address page, Time now) override;
     Submit submit_write(std::uint64_t id, Address page, Time now) override;
     std::optional<Time> retry_at() override;
