@@ -1,0 +1,1286 @@
+diff --git a/python/sglang/srt/multimodal/cache/digest.py b/python/sglang/srt/multimodal/cache/digest.py
+index 79c69399ca88952f7161fcd0c778d89b0910d823..ce217beacddbe5f998ed272cf62fe121a8934858 100644
+--- a/python/sglang/srt/multimodal/cache/digest.py
++++ b/python/sglang/srt/multimodal/cache/digest.py
+@@ -13,7 +13,6 @@ from collections.abc import Mapping
+ from enum import Enum
+ from operator import attrgetter
+
+-import blake3
+ import numpy as np
+ import torch
+ from PIL import Image
+@@ -23,6 +22,12 @@ from sglang.kernels.selector import get_kernel
+ _DOMAIN = b"sglang-mm-structured-identity-v1"
+
+
++def _blake3(data) -> bytes:
++    from blake3 import blake3
++
++    return blake3(data).digest()
++
++
+ def _frame(tag: bytes, *parts: bytes) -> bytes:
+     return tag + b"".join(len(part).to_bytes(8, "big") + part for part in parts)
+
+@@ -69,7 +74,7 @@ def _encode(value, gpu_digests) -> bytes:
+     if isinstance(value, str):
+         return _frame(b"str", value.encode())
+     if isinstance(value, (bytes, bytearray, memoryview)):
+-        return _frame(b"bytes", blake3.blake3(value).digest())
++        return _frame(b"bytes", _blake3(value))
+     if isinstance(value, Image.Image):
+         palette = value.palette
+         return _frame(
+@@ -83,7 +88,7 @@ def _encode(value, gpu_digests) -> bytes:
+                 ),
+                 gpu_digests,
+             ),
+-            blake3.blake3(value.tobytes()).digest(),
++            _blake3(value.tobytes()),
+         )
+     if isinstance(value, (torch.dtype, torch.device, np.dtype)):
+         return _frame(b"type", str(value).encode())
+@@ -105,7 +110,7 @@ def _encode(value, gpu_digests) -> bytes:
+                 .cpu()
+                 .numpy()
+             )
+-            digest = blake3.blake3(memoryview(raw)).digest()
++            digest = _blake3(memoryview(raw))
+         return _frame(
+             b"tensor",
+             str(value.dtype).encode(),
+@@ -120,7 +125,7 @@ def _encode(value, gpu_digests) -> bytes:
+             b"numpy",
+             value.dtype.str.encode(),
+             _encode(tuple(value.shape), gpu_digests),
+-            blake3.blake3(memoryview(raw.reshape(-1)).cast("B")).digest(),
++            _blake3(memoryview(raw.reshape(-1)).cast("B")),
+         )
+     if isinstance(value, (list, tuple)):
+         return _frame(
+@@ -154,7 +159,7 @@ def structured_digest(value) -> bytes:
+     for tensors in batches.values():
+         digests = get_kernel("memory.gpu_tensors_blake3")(list(tensors.values()))
+         gpu_digests.update(zip(tensors, digests))
+-    return blake3.blake3(_DOMAIN + _encode(value, gpu_digests)).digest()
++    return _blake3(_DOMAIN + _encode(value, gpu_digests))
+
+
+ def media_identity(content_config_digest: bytes, *, modality: str, metadata) -> bytes:
+diff --git a/tools/sglang-simulator/scripts/run_hybrid_whitebox_qwen3.py b/tools/sglang-simulator/scripts/run_hybrid_whitebox_qwen3.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..de5fe0935c4aed8413d3514b99cc69a1680c6dde
+--- /dev/null
++++ b/tools/sglang-simulator/scripts/run_hybrid_whitebox_qwen3.py
+@@ -0,0 +1,162 @@
++"""Drive the actual SGLang scheduler with CPU-simulated Qwen3 requests."""
++import argparse
++import json
++import math
++import os
++from pathlib import Path
++import sys
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
++    parser.add_argument("--model", required=True, type=Path)
++    parser.add_argument("--worker", required=True, type=Path)
++    parser.add_argument("--gpu-source-root", type=Path,
++                        help="Directory containing the gpu_simulator package matched to the worker")
++    parser.add_argument("--hybrid-v4-config", type=Path)
++    parser.add_argument("--output", required=True, type=Path)
++    parser.add_argument("--route", default="hbm", choices=("hbm", "staged", "direct"))
++    parser.add_argument("--mode", default="OFFLINE", choices=("OFFLINE", "BLOCKING"))
++    parser.add_argument("--prefill-tokens", type=int)
++    parser.add_argument("--chunk-tokens", type=int)
++    parser.add_argument("--request-count", type=int, default=1)
++    parser.add_argument("--decode-steps", default=2, type=int)
++    parser.add_argument("--kv-capacity", type=int)
++    parser.add_argument("--captured-workload", type=Path)
++    parser.add_argument("--attention-calibration", type=Path)
++    parser.add_argument("--read-options", type=Path)
++    parser.add_argument("--readonly-prefix", help="Bind a registered external prefix to the single request")
++    parser.add_argument("--prompt-json", type=Path, help="JSON token list or an object with a tokens list")
++    parser.add_argument("--hbf-layers", nargs="*", default=(0, 35), type=int)
++    parser.add_argument("--replica-pages", default=24576, type=int)
++    parser.add_argument("--lhb-pages", type=int)
++    parser.add_argument("--hbm-bytes", type=int)
++    parser.add_argument("--worker-timeout-s", type=float)
++    args = parser.parse_args()
++    profile = args.hybrid_v4_config
++    if profile is not None:
++        if args.captured_workload is None:
++            parser.error("v4 requires --captured-workload")
++        if args.kv_capacity is None:
++            args.kv_capacity = 40960
++    if args.prefill_tokens is None:
++        args.prefill_tokens = 512 if profile is not None else 431
++    if args.worker_timeout_s is None:
++        args.worker_timeout_s = 2700 if profile is not None else 600
++    if args.decode_steps < 1:
++        parser.error("At least one Decode step is required")
++    if not math.isfinite(args.worker_timeout_s) or args.worker_timeout_s <= 0:
++        parser.error("--worker-timeout-s must be positive and finite")
++    if args.attention_calibration is not None and args.captured_workload is None:
++        parser.error("--attention-calibration requires --captured-workload")
++    if args.read_options is not None and args.captured_workload is None:
++        parser.error("--read-options requires --captured-workload")
++    if args.readonly_prefix and (args.request_count != 1 or args.read_options is None):
++        parser.error("--readonly-prefix requires one request and a prefix registry in --read-options")
++    repository = Path(__file__).resolve().parents[3]
++    gpu_source = (args.gpu_source_root or repository.parent / "doc/hbf_cosim_design_v3").resolve()
++    if not (gpu_source / "gpu_simulator/longbench/model_session.py").is_file():
++        parser.error(f"gpu_simulator is missing from {gpu_source}")
++    chunk = args.prefill_tokens if args.chunk_tokens is None else args.chunk_tokens
++    if not 0 < chunk <= args.prefill_tokens or args.request_count < 1:
++        parser.error("Invalid Prefill chunk size or request count")
++    if (args.request_count > 1 or chunk != args.prefill_tokens) and args.captured_workload is None:
++        parser.error("Chunked and multi-request service needs a captured workload")
++    service = args.captured_workload is not None
++    output = args.output.resolve()
++    output.mkdir(parents=True, exist_ok=False)
++
++    table = output / "replay_placeholder.json"
++    table.write_text("{}\n", encoding="utf-8")
++    config = output / "simulator.json"
++    max_new_tokens = args.decode_steps + 1
++    needed = args.request_count * (args.prefill_tokens + max_new_tokens) + 1
++    capacity = args.kv_capacity if args.kv_capacity is not None else max(2048, needed)
++    if capacity < needed:
++        parser.error("KV capacity must hold the prompt and all generated tokens")
++    if args.prompt_json is not None:
++        prompt = json.loads(args.prompt_json.read_text())
++        if isinstance(prompt, dict):
++            prompt = prompt["tokens"]
++        if len(prompt) < args.prefill_tokens:
++            parser.error("Prompt token list is shorter than the requested Prefill")
++        prompt = prompt[:args.prefill_tokens]
++    else:
++        prompt = [100 + i % 16 for i in range(args.prefill_tokens)]
++    memory_overrides = {key: getattr(args, key) for key in ("lhb_pages", "hbm_bytes")
++                        if getattr(args, key) is not None}
++    for key in ("captured_workload", "attention_calibration", "read_options", "hybrid_v4_config"):
++        value = getattr(args, key)
++        if value is not None:
++            memory_overrides[key] = str(value.resolve())
++    if args.readonly_prefix:
++        memory_overrides["external_prefix_bindings"] = {"qwen3-hybrid": args.readonly_prefix}
++    config.write_text(json.dumps({
++        "platform": {"accelerator": {"name": "a100_pcie", "vendor": "nvidia",
++                     "hbm_capacity_gb": 80, "hbm_bandwidth_gb": 1935,
++                     "inter_node_bandwidth_gb": 25, "intra_node_bandwidth_gb": 32, "tflops": 312},
++                     "num_device_per_node": 1, "disk_read_bandwidth_gb": 8,
++                     "memory_read_bandwidth_gb": 64, "memory_write_bandwidth_gb": 64},
++        "scheduler": {"ignore_cpu_overhead": True},
++        "predictor": {"name": "replay", "database_path": str(table)},
++        "hybrid_read": {
++            "mode": "whitebox", "worker": str(args.worker.resolve()), "route": args.route,
++            "max_prefill_tokens": chunk, "kv_slots": capacity + 1,
++            "hbf_layers": args.hbf_layers, "replica_pages": args.replica_pages,
++            "worker_timeout_s": args.worker_timeout_s, "serve_requests": service,
++            **memory_overrides,
++        },
++    }, indent=2) + "\n", encoding="utf-8")
++    os.environ.update(
++        SGLANG_SIMULATOR_CONFIG_PATH=str(config), SGLANG_SIMULATOR_OUTPUT_DIR=str(output),
++        SGLANG_SIMULATOR_OUTPUT_MODE=args.mode, SGLANG_USE_CPU_ENGINE="1", CUDA_VISIBLE_DEVICES="",
++        HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
++    )
++    os.environ.setdefault("XDG_CACHE_HOME", str(output / "cache"))
++    os.environ.setdefault("FLASHINFER_WORKSPACE_BASE", str(output / "flashinfer"))
++    os.environ.setdefault("HF_HOME", str(output / "hf"))
++    sys.path[:0] = [str(repository), str(repository/"python"),
++                    str(repository/"tools/sglang-simulator/src"), str(gpu_source)]
++    from benchmark.simulator.bench_runner import SGLangBenchmarkRunner
++    from sglang.srt.server_args import ServerArgs
++
++    server = ServerArgs(
++        model_path=str(args.model.resolve()), load_format="dummy", device="cpu", dtype="bfloat16",
++        skip_tokenizer_init=True, context_length=capacity, max_total_tokens=capacity,
++        max_running_requests=args.request_count, max_prefill_tokens=chunk * args.request_count,
++        chunked_prefill_size=chunk, page_size=1, disable_cuda_graph=True,
++        disable_radix_cache=True, disable_overlap_schedule=True,
++        watchdog_timeout=max(300.0, args.worker_timeout_s),
++    )
++    runner = SGLangBenchmarkRunner(server, output_dir=str(output))
++    try:
++        engine = runner.engine
++        engine.start_profile()
++        params = {
++            "max_new_tokens": max_new_tokens,
++            "ignore_eos": True,
++            "temperature": 0,
++            "custom_params": {"simulation": {"total_request": args.request_count, "created_time": 0}},
++        }
++        if args.request_count == 1:
++            ids = ["qwen3-hybrid"]
++            response = engine.generate(input_ids=prompt, sampling_params=params, rid=ids[0])
++            responses = [response]
++        else:
++            ids = [f"qwen3-hybrid-{index}" for index in range(args.request_count)]
++            response = engine.generate(input_ids=[prompt] * args.request_count, sampling_params=params, rid=ids)
++            responses = response
++        if len(responses) != args.request_count or any(len(item["output_ids"]) != max_new_tokens for item in responses):
++            raise RuntimeError("SGLang did not finish all requests")
++        engine.start_profile()
++        stats = runner.get_request_stats()
++        if len(stats) != args.request_count or {item["rid"] for item in stats} != set(ids):
++            raise RuntimeError("SGLang did not record all simulated requests")
++        (output/"request.json").write_text(json.dumps({"response": response, "stats": stats}, default=float) + "\n",
++                                           encoding="utf-8")
++    finally:
++        runner.shutdown()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/sglang-simulator/src/sglang_simulator/simulation/manager/config.py b/tools/sglang-simulator/src/sglang_simulator/simulation/manager/config.py
+index b5fc4d34978223152d95ed25302279efb26586ff..fdda16650b567754fb18cb97e93d42e2681c8642 100644
+--- a/tools/sglang-simulator/src/sglang_simulator/simulation/manager/config.py
++++ b/tools/sglang-simulator/src/sglang_simulator/simulation/manager/config.py
+@@ -10,10 +10,7 @@ from sglang_simulator.simulation.utils import (
+     calc_kv_cache_per_layer_elems,
+ )
+ from sglang_simulator.spec import AcceleratorInfo, DataType, ModelInfo
+-from sglang_simulator.time_predictor import (
+-    AISimulateTimePredictor,
+-    InferTimePredictor,
+-)
++from sglang_simulator.time_predictor.base import InferTimePredictor
+ from sglang_simulator.utils import get_logger
+
+ logger = get_logger()
+@@ -230,6 +227,73 @@ class ConfigManager:
+             cls._ignore_cpu_overhead = bool(scheduler.get("ignore_cpu_overhead", False))
+         return cls._ignore_cpu_overhead
+
++    @classmethod
++    def with_hybrid_read(cls, predictor, *, offline: bool, server_args):
++        raw = cls._get_raw_config()
++        settings = raw.get("hybrid_read")
++        if settings is None:
++            return predictor
++        if settings.get("mode") == "whitebox":
++            serve_requests = settings.get("serve_requests", False)
++            if type(serve_requests) is not bool:
++                raise ValueError("Hybrid whitebox serve_requests must be a boolean")
++            if (not cls.ignore_cpu_overhead() or server_args.enable_hierarchical_cache
++                    or server_args.disaggregation_mode != "null"
++                    or not server_args.disable_radix_cache
++                    or (not serve_requests and server_args.max_running_requests != 1)
++                    or (serve_requests and not server_args.disable_overlap_schedule)):
++                raise ValueError("Hybrid whitebox requires aggregated scheduling, radix/HiCache disabled, "
++                                 "scheduler.ignore_cpu_overhead, and a compatible request mode")
++            from sglang_simulator.time_predictor.hybrid_whitebox import WhiteboxHybridPredictor
++
++            settings = dict(settings, worker=cls.resolve_config_relative_path(settings["worker"]))
++            for key in ("captured_workload", "attention_calibration", "read_options", "hybrid_v4_config"):
++                if key in settings:
++                    settings[key] = cls.resolve_config_relative_path(settings[key])
++            settings["kv_slots"] = int(settings.get("kv_slots") or ((predictor.config.max_total_tokens or 0) + 1))
++            settings["max_prefill_tokens"] = int(settings.get("max_prefill_tokens", 431))
++            if settings["kv_slots"] < settings["max_prefill_tokens"]:
++                raise ValueError("Hybrid whitebox needs kv_slots at least as large as max_prefill_tokens")
++            return WhiteboxHybridPredictor(predictor, settings=settings, out=Path(Envs.output_dir()))
++
++        # Hybrid 使用单体离线调度，阶段时长取自模拟时间线。
++        if (not offline or not cls.ignore_cpu_overhead()
++                or server_args.enable_hierarchical_cache
++                or server_args.disaggregation_mode != "null"):
++            raise ValueError("Hybrid read requires aggregated offline mode without HiCache or host-time charging")
++        settings = dict(settings)
++        native = raw.get("predictor", {})
++        if settings.get("mode") != "fixture" or native.get("name") != "replay":
++            raise ValueError("Hybrid read requires the GEMM fixture and a replay predictor")
++        for field in ("worker", "replay_config"):
++            if field in settings:
++                settings[field] = cls.resolve_config_relative_path(settings[field])
++        from sglang_simulator.time_predictor.hybrid_read import HybridReadPredictor
++
++        return HybridReadPredictor(predictor, settings=settings, out=Path(Envs.output_dir()))
++
++    @classmethod
++    def with_forward_timing(cls, predictor, *, offline: bool, server_args):
++        raw = cls._get_raw_config()
++        eager = raw.get("eager_prefill")
++        if eager is None:
++            return cls.with_hybrid_read(predictor, offline=offline, server_args=server_args)
++        if raw.get("hybrid_read") is not None:
++            raise ValueError("The Hybrid GEMM fixture and eager SILICON Prefill use separate timing modes")
++        native = raw.get("predictor", {})
++        if (not offline or not cls.ignore_cpu_overhead()
++                or server_args.disaggregation_mode != "null" or server_args.enable_hierarchical_cache
++                or native.get("name") != "aisimulate" or native.get("database_mode", "SILICON") != "SILICON"
++                or not native.get("database_path")):
++            raise ValueError("Eager Prefill requires offline SILICON mode without measured host time or HiCache")
++        from sglang_simulator.time_predictor.eager_prefill import EagerPrefillPredictor, EagerPrefillSchedule
++
++        profile = EagerPrefillSchedule(
++            Path(cls.resolve_config_relative_path(eager["profile"])), predictor,
++            Path(cls.resolve_config_relative_path(native["database_path"])),
++        )
++        return EagerPrefillPredictor(predictor, profile, Path(Envs.output_dir()))
++
+     @classmethod
+     def get_inference_time_predictor(
+         cls,
+@@ -241,6 +305,8 @@ class ConfigManager:
+         config = cls._get_raw_config()
+         predictor_config = config.get("predictor", {})
+         if predictor_config.get("name") == "aisimulate":
++            from sglang_simulator.time_predictor.aisimulate import AISimulateTimePredictor
++
+             database_mode = predictor_config.get("database_mode", "SILICON")
+             prefill_scale_factor = predictor_config.get("prefill_scale_factor", 1)
+             decode_scale_factor = predictor_config.get("decode_scale_factor", 1)
+diff --git a/tools/sglang-simulator/src/sglang_simulator/simulation/sglang/hook_bootstrap.py b/tools/sglang-simulator/src/sglang_simulator/simulation/sglang/hook_bootstrap.py
+index 87c38ac9f8a0a891d612e52430803f5decac4650..81cade8d1740757dd76d3b9b14f9cccbfcd175af 100644
+--- a/tools/sglang-simulator/src/sglang_simulator/simulation/sglang/hook_bootstrap.py
++++ b/tools/sglang-simulator/src/sglang_simulator/simulation/sglang/hook_bootstrap.py
+@@ -68,7 +68,13 @@ def run_simulator_scheduler_process(*args, **kwargs):
+     # the scheduler only after installing hooks in this process.
+     from sglang.srt.managers.scheduler import run_scheduler_process
+
+-    return run_scheduler_process(*args, **kwargs)
++    try:
++        return run_scheduler_process(*args, **kwargs)
++    finally:
++        predictor = scheduler.C_SchedulerHook.INFERENCE_PREDICTOR
++        if isinstance(predictor, (scheduler.HybridReadPredictor, scheduler.WhiteboxHybridPredictor)):
++            # 关闭常驻会话，由原生进程写出最后的累计计数。
++            predictor.close()
+
+
+ def run_simulator_detokenizer_process(*args, **kwargs):
+diff --git a/tools/sglang-simulator/src/sglang_simulator/simulation/sglang/scheduler.py b/tools/sglang-simulator/src/sglang_simulator/simulation/sglang/scheduler.py
+index 7ffa1991bc3b5db844b8b6ffb8b7869a3fb47864..46f0aaf4f83a68932f5e7961ea52d903198dced7 100644
+--- a/tools/sglang-simulator/src/sglang_simulator/simulation/sglang/scheduler.py
++++ b/tools/sglang-simulator/src/sglang_simulator/simulation/sglang/scheduler.py
+@@ -31,6 +31,8 @@ from sglang_simulator.simulation.utils import (
+ from sglang_simulator.time_predictor import InferTimePredictor
+ from sglang_simulator.time_predictor import ScheduleBatch as SimulationScheduleBatch
+ from sglang_simulator.time_predictor import ScheduleRequest
++from sglang_simulator.time_predictor.hybrid_read import FS_PER_SECOND, HybridReadPredictor
++from sglang_simulator.time_predictor.hybrid_whitebox import WhiteboxHybridPredictor
+ from sglang_simulator.utils import get_logger
+ from sglang_simulator.utils.json import CustomJsonEncoder
+
+@@ -128,6 +130,10 @@ class ReqDispatcher:
+         self.offline_recv_all_requests = False
+
+     def add(self, reqs: list):
++        # Simulated arrivals and statistics belong to individual requests.
++        reqs = [member for req in reqs for member in (
++            req if req.__class__.__name__ == "BatchTokenizedGenerateReqInput" else (req,)
++        )]
+         if self.mode == SimulationMode.BLOCKING:
+             self.immediate_release_requests.extend(reqs)
+         elif self.mode == SimulationMode.OFFLINE:
+@@ -204,10 +210,7 @@ class ReqDispatcher:
+
+         now = time.time()
+         for req in recv_reqs:
+-            if req.__class__.__name__ in [
+-                "BatchTokenizedGenerateReqInput",
+-                "TokenizedGenerateReqInput",
+-            ]:
++            if req.__class__.__name__ == "TokenizedGenerateReqInput":
+                 simulation_args = None
+                 if req.sampling_params.custom_params is not None:
+                     simulation_args = req.sampling_params.custom_params.get(
+@@ -349,14 +352,29 @@ class C_SchedulerHook(BaseHook):
+                     ConfigManager.set_scheduler_config(sched_config)
+                 sched_config = ConfigManager.get_scheduler_config()
+
+-                C_SchedulerHook.INFERENCE_PREDICTOR = (
+-                    ConfigManager.get_inference_time_predictor(
+-                        model,
+-                        hw,
+-                        sched_config,
+-                        disaggregation_mode=self.server_args.disaggregation_mode,
+-                    )
++                predictor = ConfigManager.get_inference_time_predictor(
++                    model,
++                    hw,
++                    sched_config,
++                    disaggregation_mode=self.server_args.disaggregation_mode,
++                )
++                C_SchedulerHook.INFERENCE_PREDICTOR = ConfigManager.with_forward_timing(
++                    predictor,
++                    offline=C_SchedulerHook.SIM_MODE == SimulationMode.OFFLINE,
++                    server_args=self.server_args,
+                 )
++                whitebox = C_SchedulerHook.INFERENCE_PREDICTOR
++                if isinstance(whitebox, WhiteboxHybridPredictor) and whitebox.serve_requests:
++                    def release_native_with(method):
++                        def release(req, **options):
++                            result = method(req, **options)
++                            whitebox.retire_requests((req.rid,))
++                            return result
++                        return release
++
++                    retirer = self.request_retirer
++                    retirer.release = release_native_with(retirer.release)
++                    retirer.retract = release_native_with(retirer.retract)
+             except Exception as e:
+                 logger.error(
+                     f"Failed to initialize inference time predictor. Error: {e}"
+@@ -517,7 +535,23 @@ class C_SchedulerHook(BaseHook):
+
+             if ret.__class__.__name__ == "GenerationBatchResult":
+                 simulation_batch = SimulationScheduleBatch(reqs=[])
+-                if batch.forward_mode.is_extend():
++                predictor = C_SchedulerHook.INFERENCE_PREDICTOR
++                request_slices = None
++                if (isinstance(predictor, WhiteboxHybridPredictor) and predictor.serve_requests
++                        and (batch.forward_mode.is_extend() or batch.forward_mode.is_decode())):
++                    if batch.forward_mode.is_decode():
++                        request_slices = [("decode", 1, seq_len - 1) for seq_len in batch.seq_lens_cpu.tolist()]
++                    else:
++                        running = {req.rid for req in (batch.decoding_reqs or ())}
++                        request_slices = [
++                            ("decode" if req.rid in running else "prefill", length, prefix)
++                            for req, length, prefix in zip(batch.reqs, batch.extend_lens, batch.prefix_lens, strict=True)
++                        ]
++                    simulation_batch.reqs.extend(
++                        ScheduleRequest(extend_length=m, past_kv_length=past + int(phase == "decode"))
++                        for phase, m, past in request_slices
++                    )
++                elif batch.forward_mode.is_extend():
+                     for req in batch.reqs:
+                         extend_length = getattr(req, "extend_input_len", None)
+                         if extend_length is None:
+@@ -540,11 +574,30 @@ class C_SchedulerHook(BaseHook):
+                 if not simulation_batch.is_empty():
+                     StateManager.inc_iteration()
+                     pred_start = time.perf_counter()
+-                    predicted_latency = (
+-                        C_SchedulerHook.INFERENCE_PREDICTOR.predict_infer_time(
+-                            simulation_batch
++                    predictor = C_SchedulerHook.INFERENCE_PREDICTOR
++                    if isinstance(predictor, (HybridReadPredictor, WhiteboxHybridPredictor)):
++                        kwargs = {}
++                        if isinstance(predictor, WhiteboxHybridPredictor):
++                            if batch.out_cache_loc is None:
++                                raise ValueError("Hybrid whitebox requires SGLang's allocated KV slots")
++                            kwargs["kv_slots"] = tuple(batch.out_cache_loc.tolist())
++                            if predictor.serve_requests:
++                                kwargs["request_slices"] = request_slices
++                                kwargs["token_ids"] = tuple(
++                                    tuple(req.output_ids[-1:]) if phase == "decode"
++                                    else tuple(req.get_fill_ids()[past:past + m])
++                                    for req, (phase, m, past) in zip(batch.reqs, request_slices, strict=True)
++                                )
++                        # 传入请求身份和模拟时刻，让原生会话跨前向阶段连续推进。
++                        predicted_latency = predictor.predict_step(
++                            simulation_batch,
++                            phase="prefill" if batch.forward_mode.is_extend() else "decode",
++                            start_s=StateManager.get_global_clock(),
++                            request_ids=tuple(req.rid for req in batch.reqs),
++                            **kwargs,
+                         )
+-                    )
++                    else:
++                        predicted_latency = predictor.predict_infer_time(simulation_batch)
+                     # Accumulate predictor execution time for performance analysis.
+                     C_SchedulerHook.TOTAL_PREDICTOR_TIME_COST += (
+                         time.perf_counter() - pred_start
+@@ -556,6 +609,8 @@ class C_SchedulerHook(BaseHook):
+                         time.sleep(abs(predicted_latency))
+                         now = time.time()
+                         forward_latency = now - StateManager.get_last_real_time_ts()
++                        if isinstance(predictor, WhiteboxHybridPredictor):
++                            forward_latency = predicted_latency
+                         StateManager.set_last_real_time_ts(now)
+                     else:
+                         forward_latency = predicted_latency
+@@ -593,7 +648,11 @@ class C_SchedulerHook(BaseHook):
+                 )
+
+                 StateManager.step_global_clock(visible_l2_load_dur)
+-                StateManager.step_global_clock(current_inference_dur)
++                predictor = C_SchedulerHook.INFERENCE_PREDICTOR
++                if isinstance(predictor, WhiteboxHybridPredictor) and visible_l2_load_dur == 0:
++                    StateManager.set_global_clock(predictor.last_end / FS_PER_SECOND)
++                else:
++                    StateManager.step_global_clock(current_inference_dur)
+                 # Step CPU overhead BEFORE recording latencies,
+                 # so current iter's CPU time is reflected in current iter's TTFT.
+                 now = time.time()
+diff --git a/tools/sglang-simulator/src/sglang_simulator/simulation/utils.py b/tools/sglang-simulator/src/sglang_simulator/simulation/utils.py
+index 1b07fdea0523fba1d5a5df828f1746987b805915..b548809c12bb917fb78da918c3d8d9b97326f7dc 100644
+--- a/tools/sglang-simulator/src/sglang_simulator/simulation/utils.py
++++ b/tools/sglang-simulator/src/sglang_simulator/simulation/utils.py
+@@ -2,7 +2,6 @@ import numpy as np
+ from sglang_simulator.simulation.types import RequestStats, SchedulerConfig
+ from sglang_simulator.spec.accelerator import AcceleratorInfo
+ from sglang_simulator.spec.model import ModelInfo
+-from sglang_simulator.time_predictor.aisimulate import get_perf_model
+
+
+ def calc_kv_cache_cell_elems(model_info: ModelInfo, tp_size: int, pp_size: int) -> int:
+@@ -41,6 +40,8 @@ def profile_device_available_bytes(
+             "simulator never falls back to the local GPU memory capacity."
+         )
+
++    from sglang_simulator.time_predictor.aisimulate import get_perf_model
++
+     perf_model = get_perf_model(scheduler_config, model)
+     weights = 0
+     for op in perf_model.context_ops:
+diff --git a/tools/sglang-simulator/src/sglang_simulator/time_predictor/__init__.py b/tools/sglang-simulator/src/sglang_simulator/time_predictor/__init__.py
+index 48a797c9720aecc01335ff5726e24690fb7754ac..75054c497976388685fc3d21f68dc09c363fb073 100644
+--- a/tools/sglang-simulator/src/sglang_simulator/time_predictor/__init__.py
++++ b/tools/sglang-simulator/src/sglang_simulator/time_predictor/__init__.py
+@@ -1,6 +1,3 @@
+-from sglang_simulator.time_predictor.aisimulate import (
+-    AISimulateTimePredictor,
+-)
+ from sglang_simulator.time_predictor.base import (
+     InferTimePredictor,
+     ScheduleBatch,
+@@ -9,11 +6,20 @@ from sglang_simulator.time_predictor.base import (
+ from sglang_simulator.time_predictor.ml import MLTimePredictor
+ from sglang_simulator.time_predictor.replay import ReplayTimePredictor
+
++
++def __getattr__(name):
++    if name == "AISimulateTimePredictor":
++        from sglang_simulator.time_predictor.aisimulate import AISimulateTimePredictor
++
++        return AISimulateTimePredictor
++    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
++
++
+ __all__ = (
+-    ScheduleRequest,
+-    ScheduleBatch,
+-    InferTimePredictor,
+-    AISimulateTimePredictor,
+-    MLTimePredictor,
+-    ReplayTimePredictor,
++    "ScheduleRequest",
++    "ScheduleBatch",
++    "InferTimePredictor",
++    "AISimulateTimePredictor",
++    "MLTimePredictor",
++    "ReplayTimePredictor",
+ )
+diff --git a/tools/sglang-simulator/src/sglang_simulator/time_predictor/eager_prefill.py b/tools/sglang-simulator/src/sglang_simulator/time_predictor/eager_prefill.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7de719d109c6c41394d2366fb0d7a64a434a3261
+--- /dev/null
++++ b/tools/sglang-simulator/src/sglang_simulator/time_predictor/eager_prefill.py
+@@ -0,0 +1,155 @@
++"""Replay host submission times separately from eager Prefill GPU service."""
++
++from collections import Counter
++from dataclasses import dataclass
++import hashlib
++import json
++import math
++from pathlib import Path
++
++from sglang_simulator.time_predictor.base import InferTimePredictor, ScheduleBatch
++
++
++FS_PER_MS = 10**12
++FS_PER_SECOND = 10**15
++
++
++@dataclass(frozen=True)
++class Submission:
++    offset_fs: int
++    operator: str | None
++    layer: int | None
++    observed_gpu_fs: int
++
++
++@dataclass(frozen=True)
++class ForwardTiming:
++    end_fs: int
++    silicon_fs: int
++    aux_gpu_fs: int
++    submit_idle_fs: int
++
++
++def file_hash(path: Path) -> str:
++    return hashlib.sha256(path.read_bytes()).hexdigest()
++
++
++class EagerPrefillSchedule:
++    """A calibrated single-stream host schedule for one exact Prefill shape."""
++
++    def __init__(self, path: Path, baseline, database: Path):
++        from sglang_simulator.time_predictor.aisimulate import AISimulateTimePredictor
++
++        data = json.loads(path.read_text())
++        model_path = Path(baseline.model.model_path) / "config.json"
++        self.layers = baseline.model.num_hidden_layers
++        self.input_tokens = data["input_tokens"]
++        if (
++            not isinstance(baseline, AISimulateTimePredictor)
++            or data["schema"] != "single_stream_eager_prefill_v1"
++            or data["gpu"] != baseline.hw.name
++            or data["backend"] != baseline.config.backend_name
++            or data["backend_version"] != baseline.config.backend_version
++            or data["model_config_sha256"] != file_hash(model_path)
++            or data["dtype"] != baseline.model.torch_dtype
++            or type(self.layers) is not int or self.layers < 1
++            or data["layers"] != self.layers
++            or any(getattr(baseline.config, axis) != 1 for axis in ("tp_size", "dp_size", "cp_size", "ep_size", "pp_size"))
++            or baseline.prefill_scale_factor != 1
++            or baseline.prefill_min_latency != 0
++            or baseline.enable_oom_check
++        ):
++            raise ValueError("Eager Prefill schedule does not match the selected SILICON model")
++
++        tables = {str(table.relative_to(database)): file_hash(table) for table in database.rglob("*.parquet")}
++        if not tables or data["table_sha256"] != tables:
++            raise ValueError("Eager Prefill requires the exact SILICON tables bound to the schedule")
++        self.submissions = tuple(Submission(**step) for step in data["submissions"])
++        self.host_end_fs = data["host_end_fs"]
++        if not self.submissions or type(self.host_end_fs) is not int or self.host_end_fs <= 0:
++            raise ValueError("Missing eager submission timeline")
++        previous = 0
++        for step in self.submissions:
++            if (type(step.offset_fs) is not int or not previous <= step.offset_fs <= self.host_end_fs
++                    or type(step.observed_gpu_fs) is not int or step.observed_gpu_fs <= 0
++                    or (step.layer is not None and not 0 <= step.layer < self.layers)):
++                raise ValueError("Invalid eager submission in the run profile")
++            previous = step.offset_fs
++
++        self.weights = Counter()
++        self.operator_layers = {}
++        for step in self.submissions:
++            if step.operator is not None:
++                self.weights[step.operator, step.layer] += step.observed_gpu_fs
++                self.operator_layers.setdefault(step.operator, set()).add(step.layer)
++        if any(layers not in ({None}, set(range(self.layers))) for layers in self.operator_layers.values()):
++            raise ValueError("Each SILICON operator must cover the whole model or every layer")
++
++    def check_batch(self, batch: ScheduleBatch) -> None:
++        if batch.request_info() != [[self.input_tokens, 0]]:
++            raise ValueError("Eager Prefill profile covers one uncached request of its recorded token length")
++
++    def gpu_services(self, details: dict) -> dict:
++        terms = {name: float(value) for name, value in details.items()}
++        if (any(not math.isfinite(value) or value < 0 for value in terms.values())
++                or set(self.operator_layers) - terms.keys()
++                or any(value and name not in self.operator_layers for name, value in terms.items())):
++            raise ValueError("Eager submissions do not cover the nonzero SILICON Prefill terms")
++        return {key: self._group_budget(terms[key[0]], key[1]) for key in self.weights}
++
++    def _group_budget(self, ms: float, layer: int | None) -> int:
++        fs = ms * FS_PER_MS
++        if layer is None:
++            return round(fs)
++        return round(fs * (layer + 1) / self.layers) - round(fs * layer / self.layers)
++
++    def run(self, details: dict, start_fs: int = 0) -> ForwardTiming:
++        budgets = self.gpu_services(details)
++        apportioned = Counter()
++        end = start_fs
++        silicon_fs = aux_fs = idle_fs = 0
++        for step in self.submissions:
++            submitted = start_fs + step.offset_fs
++            # 前序 GPU 工作结束后仍在等提交的时间，才计入提交空档。
++            idle_fs += max(0, submitted - end)
++            begin = max(submitted, end)
++            if step.operator is None:
++                cost = step.observed_gpu_fs
++                aux_fs += cost
++            else:
++                key = (step.operator, step.layer)
++                budget, weight = budgets[key], self.weights[key]
++                used = apportioned[key]
++                apportioned[key] += step.observed_gpu_fs
++                cost = budget * apportioned[key] // weight - budget * used // weight
++                silicon_fs += cost
++            end = begin + cost
++        host_end = start_fs + self.host_end_fs
++        idle_fs += max(0, host_end - end)
++        return ForwardTiming(max(end, host_end), silicon_fs, aux_fs, idle_fs)
++
++
++class EagerPrefillPredictor(InferTimePredictor):
++    def __init__(self, baseline, profile: EagerPrefillSchedule, out: Path):
++        super().__init__(baseline.model, baseline.hw, baseline.config)
++        self.baseline = baseline
++        self.profile = profile
++        self.out = out
++
++    def predict_infer_time(self, batch: ScheduleBatch) -> float:
++        if batch.is_decode():
++            return self.baseline.predict_infer_time(batch)
++        self.profile.check_batch(batch)
++        timing = self.profile.run(self.baseline.predict_infer_latency_dict(batch))
++        with (self.out / "eager_prefill.jsonl").open("a") as file:
++            file.write(json.dumps({
++                "silicon_gpu_fs": timing.silicon_fs, "aux_gpu_fs": timing.aux_gpu_fs,
++                "submit_idle_fs": timing.submit_idle_fs, "duration_fs": timing.end_fs,
++            }) + "\n")
++        return timing.end_fs / FS_PER_SECOND
++
++    def get_metrics(self) -> dict:
++        return {**self.baseline.get_metrics(), "eager_prefill": {"input_tokens": self.profile.input_tokens}}
++
++    def reset_metrics(self) -> None:
++        self.baseline.reset_metrics()
+diff --git a/tools/sglang-simulator/src/sglang_simulator/time_predictor/hisim_v4.py b/tools/sglang-simulator/src/sglang_simulator/time_predictor/hisim_v4.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2051560c7d34175bfbec2fdb549062315aa504a1
+--- /dev/null
++++ b/tools/sglang-simulator/src/sglang_simulator/time_predictor/hisim_v4.py
+@@ -0,0 +1,106 @@
++"""Bind hisim request replay to the validated v4 device profile."""
++from functools import lru_cache
++import json
++import os
++from pathlib import Path
++
++
++class HybridV4Profile:
++    def __init__(self, settings, out):
++        self.root = Path(settings["hybrid_v4_config"]).resolve(strict=True)
++        worker = Path(settings["worker"]).resolve()
++        if not settings.get("serve_requests") or not settings.get("captured_workload"):
++            raise ValueError("v4 requires a captured request workload")
++        self.settings = settings
++        self.read_path = out / "hybrid_v4_read.json"
++        inputs = Path(os.environ["HBF_REPLAY_INPUT_ROOT"]).resolve(strict=True)
++        operator_config = self.root / "operators.json"
++        model = json.loads(operator_config.read_text())
++        hardware = json.loads((self.root / "hardware.json").read_text())
++        if model["schema"] != 1:
++            raise ValueError("Unsupported v4 operator profile schema")
++        self.prefill = model["prefill"]
++        self.l2_lookup_ns = hardware["l2"]["lookup_ns"]
++        self.l2_total_gbps = hardware["l2"]["sum_slice_GBs"]
++        layers = list(range(36))
++        layer_list = ",".join(map(str, layers))
++        decode = model["decode"]
++        r2 = decode["r2_dependency_cycles"]
++        execution_env = {
++            "HBF_MIXED_EXECUTION": "1",
++            "HBF_DEVICE_ONLY": "1",
++            "HBF_GPU_CTA_LAYERS": "0",
++            "HBF_ATTENTION_LAYER_IDS": layer_list,
++            "HBF_DECODE_FFN_LAYER_IDS": layer_list,
++            "HBF_ATTENTION_DEPENDENCY_CYCLES": f'{r2["panel_state"]} {r2["merge_per_split"]}',
++            "HBF_K16_SPLIT_OVERLAP": "1",
++        }
++        for key in tuple(os.environ):
++            if key.startswith(("V3_", "HBF_GPU_")):
++                del os.environ[key]
++        os.environ.pop("HBF_PREFILL_K16_READ_DEPTH", None)
++        os.environ.update(execution_env)
++
++        options = json.loads((self.root / "read.json").read_text())
++        if options["ports"]["gpu_return"] != hardware["gpu_return"]:
++            raise ValueError("v4 hardware and read profiles disagree on the GPU Return port")
++        for role in ("gate_up", "down"):
++            options[f"{role}_replay"] = dict(layers=layers, k_panels_per_group=16,
++                                             cta_order=self.prefill[role]["cta_order"])
++        trace_tokens = self.prefill["attention"]["exact_trace_tokens"]
++        trace = inputs / f"qwen3-attention-trace-driven-20261130/demand/{trace_tokens}/template.bin"
++        if settings["max_prefill_tokens"] >= trace_tokens and trace.is_file():
++            options["attention_replay"] = {"trace": dict(layers=layers, files=[str(trace)], local_l1=True,
++                                                         missing_shape="resident_cta")}
++        # An explicit scenario may override read options. Preserve its trace paths when copying it.
++        if custom_path := settings.get("read_options"):
++            custom_path = Path(custom_path)
++            custom = json.loads(custom_path.read_text())
++            custom_trace = custom.get("attention_replay", {}).get("trace")
++            if custom_trace:
++                custom_trace["files"] = [str((custom_path.parent / path).resolve(strict=True))
++                                         for path in custom_trace["files"]]
++            for port, settings_override in custom.pop("ports", {}).items():
++                options["ports"].setdefault(port, {}).update(settings_override)
++            options.update(custom)
++        self.read_path.write_text(json.dumps(options, indent=2) + "\n")
++        worker_identity = json.loads(worker.with_name(worker.name + ".inputs.json").read_text())
++        manifest = {
++            "worker": str(worker), "worker_sha256": worker_identity["worker_sha256"],
++            "operator_model": str(operator_config),
++            "hardware": str(self.root / "hardware.json"), "replay_inputs": str(inputs),
++            "read_options": str(self.read_path), "custom_read_options": settings.get("read_options"),
++            "attention_trace": options.get("attention_replay", {}).get("trace"),
++            "environment": execution_env,
++        }
++        (out / "hybrid_v4_profile.json").write_text(json.dumps(manifest, indent=2, default=str) + "\n")
++
++    def plan(self):
++        from gpu_simulator.longbench.model_session import CapturedHBMPlan
++
++        timing = self.prefill["gemm_service"]
++        frequency_ratio = timing["source_sm_mhz"] / timing["candidate_sm_mhz"]
++        lookup_ns, return_gbps = self.l2_lookup_ns, self.l2_total_gbps
++
++        class HybridV4Plan(CapturedHBMPlan):
++            def layout_for(self, nodes, m, *, include_dispatch=False):
++                lines = super().layout_for(nodes, m, include_dispatch=include_dispatch).splitlines()
++                fields = lines[1].split()
++                if len(fields) != 14:
++                    raise ValueError("Unexpected GPU hardware layout for v4")
++                fields[10:12] = [str(lookup_ns), str(return_gbps)]
++                lines[1] = " ".join(fields)
++                return "\n".join(lines) + "\n"
++
++            @lru_cache(maxsize=32)
++            def step(self, phase, m, past):
++                layout, nodes = super().step(phase, m, past)
++                if phase == "prefill":
++                    nodes = [
++                        {**node, "modeled_ns": self.entry_ns + (node["modeled_ns"] - self.entry_ns) * frequency_ratio}
++                        if node["role"] in ("gate_up", "down") and node["memory_replay"][8] == 16 else node
++                        for node in nodes
++                    ]
++                return layout, nodes
++
++        return HybridV4Plan(self.settings["captured_workload"], read_options=self.read_path, serve_requests=True)
+diff --git a/tools/sglang-simulator/src/sglang_simulator/time_predictor/hybrid_read.py b/tools/sglang-simulator/src/sglang_simulator/time_predictor/hybrid_read.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a11fcfda47b87a43690d2902dd9cc46deef01cab
+--- /dev/null
++++ b/tools/sglang-simulator/src/sglang_simulator/time_predictor/hybrid_read.py
+@@ -0,0 +1,201 @@
++"""Request-level adapter for the Hybrid GEMM regression fixture."""
++
++import json
++import math
++from pathlib import Path
++import select
++import subprocess
++
++from sglang_simulator.time_predictor.base import InferTimePredictor, ScheduleBatch
++
++
++FS_PER_SECOND = 10**15
++FIXTURE_SHAPE = (256, 2048, 2048)
++
++
++def seconds_to_fs(seconds: float) -> int:
++    if not math.isfinite(seconds) or seconds < 0:
++        raise ValueError(f"Invalid simulated duration {seconds!r}")
++    return round(seconds * FS_PER_SECOND)
++
++
++class NativeReplay:
++    # 常驻进程让各前向阶段延续存储时钟和副本状态。
++    def __init__(self, worker: Path, config: str, route: str, out: Path, credits: int, timeout_s: float):
++        self.timeout_s = timeout_s
++        self.log = (out / "hybrid_native.log").open("w")
++        try:
++            self.process = subprocess.Popen(
++                [str(worker), route, str(out / "hybrid_native_trace.csv"),
++                 str(out / "hybrid_native_counters.csv"), str(credits), "--session"],
++                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
++                text=True, bufsize=1,
++            )
++        except BaseException:
++            self.log.close()
++            raise
++        try:
++            self.process.stdin.write(config.rstrip() + "\n")
++            self.process.stdin.flush()
++            if self.receive() != "READY":
++                raise RuntimeError("Hybrid native worker did not start")
++        except BaseException:
++            self.close()
++            raise
++
++    def receive(self) -> str:
++        if not select.select([self.process.stdout], [], [], self.timeout_s)[0]:
++            raise TimeoutError(f"Hybrid native worker timed out. See {self.log.name}")
++        line = self.process.stdout.readline()
++        if not line:
++            raise RuntimeError(f"Hybrid native worker exited. See {self.log.name}")
++        return line.strip()
++
++    def call(self, command: str, at: int) -> tuple[int, int]:
++        self.process.stdin.write(f"{command} {at}\n")
++        self.process.stdin.flush()
++        # 回执包含结束时刻（飞秒）和本次新增的 HBF 页读数。
++        parts = self.receive().split()
++        if len(parts) != 3 or parts[0] != "OK":
++            raise RuntimeError(f"Invalid response from Hybrid native worker: {parts!r}")
++        end, reads = map(int, parts[1:])
++        if reads < 0 or end < at or (command == "ADVANCE" and (reads or end != at)):
++            raise RuntimeError("Hybrid native worker violated the request timeline")
++        return end, reads
++
++    def close(self) -> None:
++        try:
++            if self.process.poll() is None:
++                try:
++                    self.process.stdin.write("QUIT\n")
++                    self.process.stdin.close()
++                except BrokenPipeError:
++                    pass
++                try:
++                    self.process.wait(timeout=5)
++                except subprocess.TimeoutExpired:
++                    self.process.kill()
++                    self.process.wait()
++        finally:
++            self.process.stdin.close()
++            self.process.stdout.close()
++            self.log.close()
++
++
++class HybridReadPredictor(InferTimePredictor):
++    def __init__(self, baseline, *, settings: dict, out: Path):
++        super().__init__(baseline.model, baseline.hw, baseline.config)
++        self.baseline = baseline
++        self.out = out
++        self.route = settings["route"]
++        self.mode = settings["mode"]
++        self.replay_kernel = settings.get("replay_kernel", "l2_r02")
++        if self.route not in {"hbm", "staged", "direct"} or self.mode != "fixture":
++            raise ValueError("Invalid Hybrid route or fixture mode")
++        if self.replay_kernel != "l2_r02":
++            raise ValueError("Hybrid fixture requires the frozen l2-r02 GEMM replay")
++
++        self.worker = Path(settings["worker"])
++        self.replay_config = Path(settings["replay_config"]).read_text()
++        self.shape = FIXTURE_SHAPE
++        fields = self.replay_config.split()
++        if len(fields) != 16 or int(fields[0]) != self.shape[0] or fields[7] != "evicted":
++            raise ValueError("Hybrid requires the frozen M=256 cold-launch configuration")
++        if (
++            self.model.hidden_size != self.shape[1]
++            or (self.model.num_attention_heads or 0) * (self.model.head_dim or 0) != self.shape[2]
++            or self.model.attention_arch != "MHA"
++            or self.model.torch_dtype != "bfloat16"
++            or any(getattr(self.config, axis) != 1 for axis in ("tp_size", "pp_size", "cp_size", "dp_size", "ep_size"))
++        ):
++            raise ValueError(f"Hybrid fixture requires a single-rank BF16 model matching {self.shape}")
++
++        self.credits = settings.get("page_credits", 32)
++        if type(self.credits) is not int or self.credits <= 0:
++            raise ValueError("Hybrid page_credits must be a positive integer")
++        self.worker_timeout_s = float(settings.get("worker_timeout_s", 60))
++        if not math.isfinite(self.worker_timeout_s) or self.worker_timeout_s <= 0:
++            raise ValueError("Hybrid worker_timeout_s must be positive and finite")
++        self.prefix_fs = seconds_to_fs(float(settings["fixture_prefix_s"]))
++        self.gemm_fs = seconds_to_fs(float(settings["fixture_gemm_s"]))
++        if not self.gemm_fs:
++            raise ValueError("The request fixture requires a nonzero GEMM duration")
++
++        self.native = None
++        self.epoch = 0
++        self.iteration = 0
++        self.hbf_pages = 0
++        self.last_end = 0
++
++    def predict_infer_time(self, batch: ScheduleBatch) -> float:
++        raise RuntimeError("Hybrid predictions need scheduler phase, clock, and request identity")
++
++    def predict_step(
++        self, batch: ScheduleBatch, *, phase: str, start_s: float, request_ids: tuple[str, ...]
++    ) -> float:
++        start = seconds_to_fs(start_s)
++        # 调度器传入浮点秒，换算时允许 1 飞秒的舍入差。
++        if start + 1 < self.last_end:
++            raise RuntimeError("SGLang batch clock precedes the completed Hybrid batch")
++        start = max(start, self.last_end)
++        if len(request_ids) != batch.batch_size or phase not in {"prefill", "decode"}:
++            raise ValueError("Incomplete Hybrid scheduler batch metadata")
++        if phase == "prefill" and (
++            batch.batch_size != 1 or batch.num_context_tokens != self.shape[0] or batch.total_past_kv_length
++        ):
++            raise ValueError(f"Hybrid fixture requires a single uncached {self.shape[0]}-token prefill batch")
++
++        original = seconds_to_fs(self.baseline.predict_infer_time(batch))
++        end = start + original
++        replaced = reads = 0
++        gemm_start = gemm_end = None
++        if phase == "prefill":
++            replaced = self.gemm_fs
++            suffix = original - self.prefix_fs - replaced
++            if suffix < 0:
++                raise ValueError("Fixture GEMM does not fit the original batch timing")
++            if self.native is None:
++                native_out = self.out / "hybrid-native" / f"epoch-{self.epoch}"
++                native_out.mkdir(parents=True, exist_ok=False)
++                self.native = NativeReplay(
++                    self.worker, self.replay_config, self.route, native_out, self.credits, self.worker_timeout_s
++                )
++            gemm_start = start + self.prefix_fs
++            gemm_end, reads = self.native.call("RUN", gemm_start)
++            end = gemm_end + suffix
++        if self.native is not None:
++            # 将存储时钟推进到本步结束，保留会话中的驻留副本。
++            self.native.call("ADVANCE", end)
++
++        self.iteration += 1
++        self.last_end = end
++        self.hbf_pages += reads
++        with (self.out / "hybrid_batches.jsonl").open("a") as trace:
++            trace.write(json.dumps({
++                "epoch": self.epoch, "iteration": self.iteration, "mode": self.mode, "route": self.route,
++                "phase": phase, "request_ids": request_ids, "start_fs": start, "end_fs": end,
++                "baseline_fs": original, "replaced_fs": replaced,
++                "gemm_start_fs": gemm_start, "gemm_end_fs": gemm_end, "hbf_read_pages": reads,
++            }) + "\n")
++        return (end - start) / FS_PER_SECOND
++
++    def get_metrics(self) -> dict:
++        return {**self.baseline.get_metrics(), "hybrid_read": {
++            "mode": self.mode, "route": self.route, "covered_phase": "prefill",
++            "replay_kernel": self.replay_kernel, "gemm_shape": self.shape,
++            "batches": self.iteration, "hbf_read_pages": self.hbf_pages,
++        }}
++
++    def reset_metrics(self) -> None:
++        self.baseline.reset_metrics()
++        if self.iteration:
++            self.close()
++            self.epoch += 1
++            self.iteration = 0
++            self.hbf_pages = 0
++            self.last_end = 0
++
++    def close(self) -> None:
++        if self.native is not None:
++            self.native.close()
++            self.native = None
+diff --git a/tools/sglang-simulator/src/sglang_simulator/time_predictor/hybrid_whitebox.py b/tools/sglang-simulator/src/sglang_simulator/time_predictor/hybrid_whitebox.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6996f555ccc66e03b8e2477d1e9958c5bea65e1
+--- /dev/null
++++ b/tools/sglang-simulator/src/sglang_simulator/time_predictor/hybrid_whitebox.py
+@@ -0,0 +1,230 @@
++"""Run a persistent Qwen3 graph model from the SGLang scheduler."""
++import json
++import math
++from pathlib import Path
++
++from sglang_simulator.time_predictor.base import InferTimePredictor
++from sglang_simulator.time_predictor.hybrid_read import FS_PER_SECOND, seconds_to_fs
++
++
++class WhiteboxHybridPredictor(InferTimePredictor):
++    def __init__(self, baseline, *, settings, out: Path):
++        super().__init__(baseline.model, baseline.hw, baseline.config)
++        profile = None
++        if settings.get("hybrid_v4_config"):
++            from sglang_simulator.time_predictor.hisim_v4 import HybridV4Profile
++
++            profile = HybridV4Profile(settings, out)
++        from gpu_simulator.longbench.model_session import CapturedHBMPlan, ModelPlan, NativeModel
++        from gpu_simulator.longbench.model import FFN, VOCAB
++
++        hf_config = self.model.hf_config
++        if hasattr(hf_config, "to_dict"):
++            hf_config = hf_config.to_dict()
++        hf_config = hf_config or {}
++        if (self.model.hidden_size != 4096 or self.model.num_hidden_layers != 36
++                or self.model.num_attention_heads != 32 or self.model.head_dim != 128
++                or self.model.num_key_value_heads != 8 or self.model.vocab_size != VOCAB
++                or hf_config.get("intermediate_size") != FFN
++                or hf_config.get("max_position_embeddings") != 40960
++                or hf_config.get("tie_word_embeddings", False)
++                or self.model.torch_dtype != "bfloat16" or self.model.attention_arch != "MHA"
++                or any(getattr(self.config, axis) != 1
++                       for axis in ("tp_size", "pp_size", "cp_size", "dp_size", "ep_size"))):
++            raise ValueError("Hybrid whitebox requires a single-rank BF16 Qwen3-8B model")
++        capture = settings.get("captured_workload")
++        attention_calibration = settings.get("attention_calibration")
++        read_options = settings.get("read_options")
++        self.serve_requests = settings.get("serve_requests", False)
++        if attention_calibration and not capture:
++            raise ValueError("Prefill Attention calibration requires a captured GPU workload")
++        if read_options and not capture:
++            raise ValueError("Hybrid read options require a captured GPU workload")
++        if self.serve_requests and not capture:
++            raise ValueError("Hybrid request service requires captured dispatch templates")
++        if profile is not None:
++            self.plan = profile.plan()
++        else:
++            self.plan = (CapturedHBMPlan(capture, attention_calibration, read_options,
++                                         serve_requests=self.serve_requests) if capture else ModelPlan())
++        self.route = settings["route"]
++        options = getattr(self.plan, "options", None)
++        self.layer_routes = getattr(options, "layer_routes", None)
++        self.object_routes = getattr(options, "object_routes", {})
++        qkv_object_routes = getattr(options, "qkv_object_routes", {})
++        if qkv_object_routes:
++            defaults = (dict.fromkeys(settings.get("hbf_layers", (0, 35)), self.route)
++                        if self.layer_routes is None else self.layer_routes)
++            self.layer_routes = defaults | qkv_object_routes
++        self.prefixes = getattr(options, "readonly_prefixes", {})
++        self.prefix_bindings = settings.get("external_prefix_bindings", {})
++        if (not isinstance(self.prefix_bindings, dict)
++                or any(not isinstance(req, str) or not isinstance(prefix, str) or prefix not in self.prefixes
++                       for req, prefix in self.prefix_bindings.items())
++                or (self.prefix_bindings and not self.serve_requests)):
++            raise ValueError("External prefix bindings require registered Hybrid prefix objects and request ids")
++        if self.layer_routes is not None or self.object_routes or self.prefix_bindings:
++            routes = set(self.layer_routes.values() if self.layer_routes is not None else (self.route,))
++            routes.update(self.object_routes.values())
++            routes.update(self.prefixes[prefix]["route"] for prefix in self.prefix_bindings.values())
++            routes.discard("hbm")
++            self.route = "mixed" if len(routes) > 1 else next(iter(routes), "hbm")
++        self.native_type = NativeModel
++        self.settings = settings
++        self.out = out
++        self.native = None
++        self.epoch = 0
++        self.reset_counters()
++
++    def reset_counters(self):
++        self.rid = None
++        self.past = 0
++        self.last_end = 0
++        self.steps = 0
++        self.pages = 0
++        self.requests = {}
++        self.next_request = 1
++        self.batches = 0
++        self.retired_requests = 0
++
++    def open_native(self):
++        destination = self.out / "hybrid-whitebox" / f"epoch-{self.epoch}"
++        destination.mkdir(parents=True, exist_ok=False)
++        self.native = self.native_type(
++            self.settings["worker"], self.plan, destination,
++            max_prefill=int(self.settings["max_prefill_tokens"]),
++            kv_slots=int(self.settings["kv_slots"]),
++            placement=self.settings.get("hbf_layers", [0, 35]),
++            route=self.settings["route"], credits=int(self.settings.get("page_credits", 32)),
++            replica_pages=int(self.settings.get("replica_pages", 24576)),
++            lhb_pages=self.settings.get("lhb_pages"),
++            hbm_bytes=int(self.settings.get("hbm_bytes", self.hw.hbm_bytes)),
++            timeout=float(self.settings.get("worker_timeout_s", 600)),
++        )
++
++    def predict_infer_time(self, batch):
++        raise RuntimeError("Hybrid whitebox needs scheduler phase, clock, request ID and KV slots")
++
++    def predict_step(self, batch, *, phase, start_s, request_ids, kv_slots, request_slices=None, token_ids=None):
++        if self.serve_requests:
++            return self.predict_batch(request_slices, start_s=start_s, request_ids=request_ids, kv_slots=kv_slots,
++                                      token_ids=token_ids)
++        if batch.batch_size != 1 or len(request_ids) != 1 or phase not in {"prefill", "decode"}:
++            raise ValueError("Hybrid whitebox requires a single Prefill or Decode request")
++        (m, scheduler_kv), = batch.request_info()
++        if len(kv_slots) != m or any(not 0 <= index < self.settings["kv_slots"] for index in kv_slots):
++            raise ValueError("SGLang KV slots do not fit the configured model pool")
++        request, = request_ids
++        # Decode metadata counts the token being appended in this step.
++        past = scheduler_kv - int(phase == "decode")
++        fresh = request != self.rid
++        if ((fresh and (phase != "prefill" or past != 0))
++                or (not fresh and past != self.past)):
++            raise ValueError("SGLang KV context does not match the Hybrid request state")
++        start = self.start_tick(start_s)
++        if self.native is None:
++            self.open_native()
++        end, pages, nodes = self.native.predict(
++            phase=phase, start_fs=start, past=past, slots=kv_slots, fresh=fresh,
++        )
++        self.rid, self.past, self.last_end = request, past + m, end
++        self.record(request, phase, m, past, kv_slots, start, end, pages, nodes)
++        return (end - start) / FS_PER_SECOND
++
++    def start_tick(self, start_s):
++        start = seconds_to_fs(start_s)
++        # The scheduler exposes floating-point seconds while the native worker keeps exact ticks.
++        precision_fs = max(1, math.ceil(math.ulp(start_s) * FS_PER_SECOND))
++        if abs(start - self.last_end) <= precision_fs:
++            start = self.last_end
++        elif start < self.last_end:
++            raise ValueError("SGLang step starts before the previous Hybrid completion")
++        return start
++
++    def predict_batch(self, slices, *, start_s, request_ids, kv_slots, token_ids=None):
++        if (not slices or len(slices) != len(request_ids) or len(set(request_ids)) != len(request_ids)
++                or sum(m for _, m, _ in slices) != len(kv_slots) or len(set(kv_slots)) != len(kv_slots)
++                or any(not 0 <= index < self.settings["kv_slots"] for index in kv_slots)):
++            raise ValueError("Invalid Hybrid batch request identities or KV slots")
++        cursor = 0
++        work = []
++        tokens = token_ids if token_ids is not None else (None,)*len(slices)
++        for request, (phase, m, local_past), input_ids in zip(request_ids, slices, tokens, strict=True):
++            old = self.requests.get(request)
++            prefix = self.prefix_bindings.get(request)
++            past = local_past + (self.prefixes[prefix]["tokens"] if prefix else 0)
++            fresh = phase == "prefill" and local_past == 0
++            if (phase not in {"prefill", "decode"} or m <= 0 or local_past < 0 or past + m > 40960
++                    or (not fresh and (old is None or old[1] != past))
++                    or (phase == "decode" and m != 1)):
++                raise ValueError(f"Invalid Hybrid request history for {request!r}")
++            # 先检查本批所有图模板，避免中途才发现某个成员无法回放。
++            self.plan.step(phase, m, past)
++            work.append((request, old, fresh, phase, m, past, kv_slots[cursor:cursor + m], prefix, input_ids))
++            cursor += m
++
++        start = self.start_tick(start_s)
++        if self.native is None:
++            self.open_native()
++        self.batches += 1
++        head = start
++        # 已采集图是单请求派发。批内按顺序走同一个 worker 和共享资源时钟。
++        for index, (request, old, fresh, phase, m, past, slots, prefix, input_ids) in enumerate(work):
++            native_id = old[0] if old else self.next_request
++            if old is None:
++                self.next_request += 1
++            end, pages, nodes = self.native.predict(
++                phase=phase, start_fs=head, past=past, slots=slots, fresh=fresh, request=native_id,
++                prefix=prefix if fresh else None, token_ids=input_ids,
++            )
++            self.requests[request] = (native_id, past + m)
++            self.record(request, phase, m, past, slots, head, end, pages, nodes,
++                        batch=self.batches, batch_member=index, batch_size=len(work),
++                        **({"readonly_prefix": prefix} if prefix else {}))
++            head = end
++        self.last_end = head
++        return (head - start) / FS_PER_SECOND
++
++    def retire_requests(self, request_ids):
++        if not self.serve_requests:
++            return
++        for request in request_ids:
++            active = self.requests.get(request)
++            if active is not None:
++                self.native.retire(active[0])
++                del self.requests[request]
++                self.retired_requests += 1
++
++    def record(self, request, phase, m, past, kv_slots, start, end, pages, nodes, **batch):
++        self.steps += 1
++        self.pages += pages
++        if self.serve_requests and phase == "prefill":
++            template, _ = self.plan.template(phase, m, past)
++            batch["dispatch_prefill_tokens"] = template.get("dispatch_prefill_tokens", m)
++            if "qkv_launch_origin" in template:
++                batch["qkv_launch_origin"] = template["qkv_launch_origin"]
++        with (self.out / "hybrid_whitebox_batches.jsonl").open("a", encoding="utf-8") as stream:
++            stream.write(json.dumps(dict(
++                epoch=self.epoch, step=self.steps, request_id=request, phase=phase, m=m, past=past,
++                kv_slots=kv_slots, route=self.route, start_fs=start, end_fs=end,
++                **({"layer_routes": self.layer_routes} if self.layer_routes is not None else {}),
++                **({"object_routes": self.object_routes} if self.object_routes else {}),
++                hbf_pages=pages, native_nodes=nodes, **batch,
++            )) + "\n")
++
++    def get_metrics(self):
++        scope = ({"batch_execution": "serial_members", "batches": self.batches,
++                  "retired_requests": self.retired_requests} if self.serve_requests else {})
++        return {"hybrid_whitebox": {"route": self.route, "steps": self.steps,
++                                    "hbf_read_pages": self.pages, "layers": 36, **scope}}
++
++    def reset_metrics(self):
++        if self.native is not None:
++            self.close()
++            self.epoch += 1
++        self.reset_counters()
++
++    def close(self):
++        if self.native is not None:
++            self.native.close()
++            self.native = None
