@@ -49,6 +49,26 @@ struct PortTiming {
     std::uint32_t max_in_flight = 0;  // Zero leaves propagation pipelined without a credit limit.
 };
 
+struct LhbMacroConfig {
+    unsigned bank_groups;
+    unsigned macros_per_group;
+    Address macro_width_bits;
+    std::uint64_t clock_hz;
+    Address port_budget;
+    Address group_line_bytes = 0;  // Zero uses the full width of a group.
+    std::uint32_t utilization_numerator = 1;
+    std::uint32_t utilization_denominator = 1;
+
+    Address macro_count() const { return Address(bank_groups) * macros_per_group; }
+    Address macro_width_bytes() const { return macro_width_bits / 8; }
+    Address line_bytes() const { return group_line_bytes ? group_line_bytes : macros_per_group * macro_width_bytes(); }
+    double bytes_per_ns_per_macro() const { return double(macro_width_bytes()) * clock_hz / 1e9; }
+    double utilization() const { return double(utilization_numerator) / utilization_denominator; }
+    Time service_time(Address beats) const {
+        return cycle_time(beats * utilization_denominator, clock_hz * utilization_numerator);
+    }
+};
+
 struct HbmChannelConfig {
     unsigned groups;
     Address stripe_bytes;
@@ -106,6 +126,11 @@ struct Config {
     Address address_fragment_bytes = page_bytes;
     bool sdk_accept_before_eviction = false;
     Address address_l2_fill_bytes = 4ULL << 20;
+    // Keep the direct path while placing its LHB slots in HBM.
+    bool lhb_in_hbm = false;
+    // With no separate write port, sram supplies both directions.
+    std::optional<PortTiming> sram_write{};
+    std::optional<LhbMacroConfig> lhb_macros{};
 };
 
 struct Counters {
@@ -123,6 +148,8 @@ struct Counters {
     std::uint64_t rx_read = 0;
     std::uint64_t lhb_write = 0;
     std::uint64_t lhb_read = 0;
+    std::uint64_t lhb_macro_wire_read = 0;
+    std::uint64_t lhb_macro_wire_write = 0;
     std::uint64_t gpu_return = 0;
     std::uint64_t page_merges = 0;
     std::uint64_t lhb_evictions = 0;

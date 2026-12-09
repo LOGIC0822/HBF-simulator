@@ -89,7 +89,7 @@ python3 -B scripts/check_smoke.py "$out"
 bash run_v4.sh build --test-l2
 build/test_l2_storage
 bash run_v4.sh build --test-contracts
-for case in time fragments mask cancel failure busy sdk; do
+for case in time fragments mask cancel failure busy sdk sram-shared sram-1r1w lhb-macros lhb-working-point; do
     build/test_memory_contracts "$case"
 done
 bash run_v4.sh build --test-gpu
@@ -100,3 +100,82 @@ done
 ~~~
 
 如设置了 `HBF_BUILD_DIR`，从该目录启动这些回归程序。
+
+## SRAM 容量和端口
+
+v4 默认分配 **40 MiB SRAM**，其中 LHB 为 **39.8125 MiB**、TX 为 **64 KiB**（16 个 4 KiB 页槽）、RX 为 **128 KiB**（32 个 4 KiB 页槽）。
+
+Direct 路径的 LHB 使用 **8 个 bank group**，每组含 **6 个 256 bit（32 B）1R1W 宏**。128 B 行按地址在组间轮转，每行占本组的四个宏。组内下一行从接下来的宏开始，跨行轮转使用全部六个宏。同一宏的读口和写口各自排队，组内各宏与不同组可以同时服务。HBF 填入仍以 4 KiB 页为单位，整页在所有宏完成写入后发布。GPU 只读取所需的 sector。模型对每个涉及的宏按 32 B 的传输单位计时，并保留逻辑字节账本。
+
+48 个宏各有一个读口和一个写口，共 **96 个工作端口**。`port_budget = 192` 记录两倍设计余量。**2 GHz** 对应读、写理论峰值各 **3,072 GB/s**。模型通过 `utilization_numerator = 2`、`utilization_denominator = 3` 把每个宏的 32 B 服务时间从 **0.5 ns** 调整到 **0.75 ns**，因此每方向的工作点是 **2,048 GB/s**，双向工作带宽密度约 **103 GB/s/MiB**。地址落入同一宏同一方向时仍排队。TX 和 RX 沿用各 256 GB/s 的共享读、写端口。
+
+编辑 [configs/v4/read.json](configs/v4/read.json) 可改默认值，也可以为单次运行用 `--read-options` 传入 JSON。自定义文件中的 `sram` 对象需包含四个容量字段，单位为字节，且按 4 KiB 对齐。LHB、TX、RX 之和须小于或等于总容量。下面是 16 MiB 的配置示例。
+
+~~~json
+{
+  "sram": {
+    "capacity_bytes": 16777216,
+    "lhb_bytes": 16580608,
+    "tx_bytes": 65536,
+    "rx_bytes": 131072,
+    "lhb_macros": {
+      "bank_groups": 8,
+      "macros_per_group": 6,
+      "macro_width_bits": 256,
+      "clock_hz": 2000000000,
+      "port_budget": 192,
+      "group_line_bytes": 128,
+      "utilization_numerator": 2,
+      "utilization_denominator": 3
+    },
+    "write_port": {"gbps": 256, "latency_ns": 0}
+  },
+  "ports": {"lhb": {"gbps": 256, "latency_ns": 0}}
+}
+~~~
+
+`ports.lhb` 和 `sram.write_port` 控制 TX/RX 共用的读、写数据口。省略 `lhb_macros` 时，LHB 也使用这对口。省略 `write_port` 时，这些缓冲的读写共用 `ports.lhb`。支持把单个分区设为 0。使用 Direct 读取时 LHB 至少需要一页，使用 Staged 读取时 RX 至少需要一页。实际容量写入 `memory_budget.json`。LHB 的宏数量、端口预算、带宽和实际传输字节写入 `memory_usage.json`。
+
+在线 Qwen 的 KV 写入 HBM，TX 容量会预留，HBF 页写回由原生接口测试。下面的原生回归输出宏时间线，可检查页填入、32 B sector、组内并发、跨组并发和同宏读写重叠。
+
+~~~bash
+bash run_v4.sh build --test-contracts
+build/test_memory_contracts lhb-working-point /tmp/v4-lhb-working-point.csv
+~~~
+
+## 本机已配置的运行入口
+
+如果仓库根目录有 `.env.local`，在根目录加载它即可使用本机的 SDK、SystemC、hisim、Qwen3-8B 和回放输入包。下面的短联调使用已准备好的 36 层缩减图。
+
+~~~bash
+source .env.local
+mkdir -p results
+out=$(mktemp -d "$PWD/results/v4-local-XXXXXX")
+for route in hbm staged direct; do
+    bash run_v4.sh docker "$out/$route" \
+        --prefill-tokens 8 --decode-steps 1 \
+        --captured-workload "$HBF_SMOKE_INPUT_DIR/capture.json" \
+        --read-options "$HBF_SMOKE_INPUT_DIR/$route.json" --readonly-prefix smoke
+done
+python3 -B scripts/check_smoke.py "$out"
+~~~
+
+修改源码后，先运行 `bash run_v4.sh build` 重新构建 Worker。`deps/captured_workload.json` 提供完整算子图，可用 `--prefill-tokens 512 --decode-steps 2` 运行更长的样本。
+
+旧版 HBM 压力实验的[原生回放入口](src/experiments/qwen_kv_hbm_pressure.cpp)调用 v4 的 Memory 和 SystemC SDK，沿用原实验的 8 MiB 缓冲和共享端口，可复现 HBF 回读、写回和写后读。下面比较同一批 9 MiB KV 在两种缓冲下的写后读。
+
+~~~bash
+source .env.local
+bash run_v4.sh build --kv-hbm-pressure
+build/hbf_kv_hbm_pressure roundtrip sram 0 9437184 1500
+build/hbf_kv_hbm_pressure roundtrip hbm 0 9437184 1500
+~~~
+
+这两条命令均以 1,500 GB/s 发起额外的本地 HBM 读。`hbm` 将 LHB 和 TX 放入 HBM，并使用 0 B SRAM。该回放直接调用原生页读写接口。v4 在线 Qwen 请求的 HBF 路径用于只读前缀，在线 KV 仍按上述运行说明写入 HBM。
+
+原生回放也可指定 SRAM 布局。可选参数依次为 SRAM、LHB、TX、RX 的字节数，以及读口和写口的 GB/s。写口速率填 0 时使用共享端口。这个 Direct 回放会预留所设的 RX 容量，回读数据经过 LHB。
+
+~~~bash
+build/hbf_kv_hbm_pressure roundtrip sram 0 9437184 1500 \
+    --sram-layout 41943040 41746432 65536 131072 256 256
+~~~

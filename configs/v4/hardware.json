@@ -40,7 +40,6 @@
   "hybrid": {
     "immutable_page_B": 4096,
     "device_credits": 32,
-    "rx_capacity_B": 131072,
     "l2_fill_capacity_B": 4194304,
     "gpu_receiver_capacity_B": 4194304,
     "hbf_return": {
@@ -48,17 +47,9 @@
       "latency_ns": 20,
       "max_in_flight": 8
     },
-    "rx": {
-      "gbps": 512,
-      "latency_ns": 0,
-      "max_in_flight": 16
-    },
-    "lhb": {
-      "gbps": 512,
-      "latency_ns": 0
-    },
     "writeback_candidate": "disabled",
-    "capacity": "scenario parameter for the Staged HBM replica and Direct LHB"
+    "sram_profile": "read.json",
+    "capacity": "scenario parameter for the Staged HBM replica"
   },
   "issue_control_use": "paired diagnostics only",
   "host_timing": "device_only"

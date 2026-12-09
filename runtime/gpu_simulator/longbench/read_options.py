@@ -8,6 +8,7 @@ from pathlib import Path
 PORTS = {"hbm", "lhb", "rx", "hbf_return", "gpu_return"}
 FS_PER_NS = 10**6
 MAX_TICK = (1 << 64) - 1
+PAGE_BYTES = 4096
 
 
 def ticks(ns):
@@ -17,6 +18,17 @@ def ticks(ns):
     if result >= MAX_TICK:
         raise ValueError("Read profile time exceeds the native clock")
     return result
+
+
+def port_timing(name, spec):
+    if not isinstance(spec, dict) or set(spec) - {"gbps", "latency_ns", "max_in_flight"}:
+        raise ValueError(f"Invalid parameters for {name}")
+    rate, limit = spec.get("gbps"), spec.get("max_in_flight", 0)
+    if (type(rate) not in (int, float) or not isfinite(rate) or rate < 0
+            or (rate == 0 and name not in {"hbf_return", "gpu_return"})
+            or type(limit) is not int or not 0 <= limit < 1 << 32):
+        raise ValueError(f"Invalid bandwidth or in-flight limit for {name}")
+    return rate, ticks(spec.get("latency_ns", 0)), limit
 
 
 def selected_layers(value, layers):
@@ -49,7 +61,7 @@ class ReadOptions:
                                                       "decode_replay", "activation_replay",
                                                       "memory_counters", "parallel_down_replay_layers",
                                                       "parallel_down_stream_weights", "prefill_async_gemm", "oproj_wave_issue",
-                                                      "metadata_replay"}:
+                                                      "metadata_replay", "sram"}:
             raise ValueError("Unknown Hybrid read option")
         self.metadata_replay = data.get("metadata_replay", False)
         if type(self.metadata_replay) is not bool or (self.metadata_replay and not serve_requests):
@@ -133,16 +145,41 @@ class ReadOptions:
         ports = data.get("ports", {})
         if not isinstance(ports, dict) or set(ports) - PORTS:
             raise ValueError("Unknown Hybrid read port")
-        self.ports = {}
-        for name, spec in ports.items():
-            if not isinstance(spec, dict) or set(spec) - {"gbps", "latency_ns", "max_in_flight"}:
-                raise ValueError(f"Invalid parameters for {name}")
-            rate, limit = spec.get("gbps"), spec.get("max_in_flight", 0)
-            if (type(rate) not in (int, float) or not isfinite(rate) or rate < 0
-                    or (rate == 0 and name in {"hbm", "lhb", "rx"})
-                    or type(limit) is not int or not 0 <= limit < 1 << 32):
-                raise ValueError(f"Invalid bandwidth or in-flight limit for {name}")
-            self.ports[name] = (rate, ticks(spec.get("latency_ns", 0)), limit)
+        self.ports = {name: port_timing(name, spec) for name, spec in ports.items()}
+        self.sram = data.get("sram")
+        self.sram_write = None
+        self.lhb_macros = None
+        if self.sram is not None:
+            keys = {"capacity_bytes", "lhb_bytes", "tx_bytes", "rx_bytes"}
+            if (not isinstance(self.sram, dict) or not keys <= self.sram.keys()
+                    or set(self.sram) - keys - {"write_port", "lhb_macros"}):
+                raise ValueError("SRAM requires capacity_bytes, lhb_bytes, tx_bytes and rx_bytes")
+            if any(type(self.sram[key]) is not int or not 0 <= self.sram[key] <= MAX_TICK
+                   or self.sram[key] % PAGE_BYTES for key in keys):
+                raise ValueError("SRAM capacities must be nonnegative and aligned to 4 KiB")
+            if sum(self.sram[key] for key in ("lhb_bytes", "tx_bytes", "rx_bytes")) > self.sram["capacity_bytes"]:
+                raise ValueError("LHB, TX and RX exceed SRAM capacity")
+            if self.sram.get("write_port") is not None:
+                self.sram_write = port_timing("sram.write_port", self.sram["write_port"])
+            if "lhb_macros" in self.sram:
+                macros = self.sram["lhb_macros"]
+                fields = ("bank_groups", "macros_per_group", "macro_width_bits", "clock_hz", "port_budget")
+                optional = {"group_line_bytes", "utilization_numerator", "utilization_denominator"}
+                if (not isinstance(macros, dict) or not set(fields) <= macros.keys()
+                        or macros.keys() - set(fields) - optional
+                        or any(type(value) is not int or not 0 < value <= MAX_TICK for value in macros.values())):
+                    raise ValueError("LHB macro geometry requires positive integer parameters")
+                groups, lanes, width_bits, clock, budget = (macros[key] for key in fields)
+                width = width_bits // 8
+                line = macros.get("group_line_bytes", lanes * width)
+                numerator = macros.get("utilization_numerator", 1)
+                denominator = macros.get("utilization_denominator", 1)
+                if (groups * lanes >= 1 << 32 or 2 * groups * lanes > budget or width_bits % 8
+                        or PAGE_BYTES % line or line % width or line // width > lanes):
+                    raise ValueError("LHB lines must divide a page, fit the group width and fit the port budget")
+                if numerator > denominator or denominator >= 1 << 32 or clock * numerator > MAX_TICK:
+                    raise ValueError("Invalid LHB working utilization or clock rate")
+                self.lhb_macros = (groups, lanes, width_bits, clock, budget, line, numerator, denominator)
 
         self.layer_routes = None
         if "layer_routes" in data:
@@ -210,6 +247,12 @@ class ReadOptions:
 
     def wire(self, *, service_features="", qkv_routes=None):
         ports = "".join(f"{name} {rate} {latency} {limit}\n" for name, (rate, latency, limit) in self.ports.items())
+        if self.sram is not None:
+            layout = " ".join(str(self.sram[key]) for key in ("capacity_bytes", "tx_bytes", "rx_bytes"))
+            write = " ".join(map(str, self.sram_write)) if self.sram_write is not None else ""
+            ports += f"sram {layout} {int(self.sram_write is not None)} {write}\n"
+            if self.lhb_macros is not None:
+                ports += "lhb_macros " + " ".join(map(str, self.lhb_macros)) + "\n"
         selected = self.layer_routes if qkv_routes is None else qkv_routes
         routes = selected or {}
         mapping = "".join(f"{layer} {route}\n" for layer, route in routes.items())

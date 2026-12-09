@@ -2188,7 +2188,8 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     Address hbm_capacity, lhb_pages, local_weights, workspace;
     require(bool(std::cin >> layers >> kv_capacity >> placement_count >> hbm_capacity >> lhb_pages >>
                  local_weights >> workspace) && layers == 36 && kv_capacity >= ceiling.m && credits && replicas &&
-            lhb_pages && local_weights && workspace, "Invalid Qwen3 model memory configuration");
+            lhb_pages <= std::numeric_limits<Address>::max() / page_bytes && local_weights && workspace,
+            "Invalid Qwen3 model memory configuration");
     std::vector<bool> placed(layers);
     std::vector<Route> layer_routes(layers, Route::hbm);
     for (unsigned i = 0; i < placement_count; ++i) {
@@ -2257,6 +2258,7 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     bool host_events = false;
     PrefetchConfig prefetch_config;
     const char* gpu_return_source = "default";
+    std::optional<Address> sram_capacity;
     if (advanced) {
         unsigned count;
         std::set<std::string> names;
@@ -2275,6 +2277,36 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                 gpu_return_source = "read-ports";
             }
             else require(false, "Unknown read port");
+        }
+        if ((std::cin >> std::ws).peek() == 's') {
+            std::string tag;
+            Address total;
+            bool split;
+            require(bool(std::cin >> tag >> total >> config.tx_capacity >> config.rx_capacity >> split) &&
+                    tag == "sram" && total % page_bytes == 0 && config.tx_capacity % page_bytes == 0 &&
+                    config.rx_capacity % page_bytes == 0,
+                    "Invalid SRAM partition layout");
+            sram_capacity = total;
+            if (split) {
+                PortTiming write;
+                require(bool(std::cin >> write.bytes_per_ns >> write.propagation >> write.max_in_flight),
+                        "Invalid SRAM write port");
+                config.sram_write = write;
+            }
+            if ((std::cin >> std::ws).peek() == 'l') {
+                LhbMacroConfig macros{};
+                require(bool(std::cin >> tag >> macros.bank_groups >> macros.macros_per_group >>
+                             macros.macro_width_bits >> macros.clock_hz >> macros.port_budget) &&
+                        tag == "lhb_macros", "Invalid LHB macro configuration");
+                std::string options;
+                std::getline(std::cin, options);
+                std::istringstream extra(options);
+                if (!(extra >> std::ws).eof())
+                    require(bool(extra >> macros.group_line_bytes >> macros.utilization_numerator >>
+                                 macros.utilization_denominator) && (extra >> std::ws).eof(),
+                            "Invalid LHB group line width or working utilization");
+                config.lhb_macros = macros;
+            }
         }
         bool override_routes;
         require(bool(std::cin >> override_routes >> count) && count <= layers &&
@@ -2330,6 +2362,7 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                                               [](Route r) { return r != Route::hbm; });
     auto remote_bytes = remote_count * ceiling.b_bytes();
     bool staged = std::find(layer_routes.begin(), layer_routes.end(), Route::staged) != layer_routes.end();
+    bool direct = std::find(layer_routes.begin(), layer_routes.end(), Route::direct) != layer_routes.end();
     Objects objects;
     Address remote_reserved = remote_bytes, local_prefix = 0, remote_prefix = 0;
     unsigned max_attention_splits = 1;
@@ -2357,6 +2390,7 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
                 remote_reserved += reserved;
                 (prefix_tokens ? remote_prefix : remote_bytes) += size;
                 staged |= object_route == Route::staged;
+                direct |= object_route == Route::direct;
             } else if (prefix_tokens) {
                 local_prefix += size;
             }
@@ -2397,12 +2431,19 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
     const auto resident = local_end - remote_reserved;
     require(resident <= hbm_capacity, "HBM cannot hold the local weights, KV pool and workspace");
     const auto staged_capacity = std::min(replicas, (hbm_capacity - resident)/page_bytes*page_bytes);
-    require(!staged || staged_capacity, "HBM has no full page available for staged replicas");
+    require(!staged || (staged_capacity && config.rx_capacity >= page_bytes),
+            "Staged reads require an RX page and space for an HBM replica");
+    require(!direct || lhb_pages, "Direct reads require an LHB page");
     config.hbm_capacity = hbm_capacity;
     config.hbm_local_reserved = resident;
     config.max_replica_bytes = staged_capacity;
     config.lhb_capacity = lhb_pages*page_bytes;
-    config.sram_capacity = config.lhb_capacity + config.rx_capacity;
+    if (sram_capacity) config.sram_capacity = *sram_capacity;
+    else {
+        require(config.rx_capacity <= std::numeric_limits<Address>::max() - config.lhb_capacity,
+                "SRAM capacity overflows");
+        config.sram_capacity = config.lhb_capacity + config.rx_capacity;
+    }
     std::unique_ptr<SystemCDevice> device;
     if (remote_reserved) device = std::make_unique<SystemCDevice>();
     std::unordered_map<std::string, double> decode_return_rates;
@@ -2626,7 +2667,11 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
            << ",\n  \"workspace_bytes\": " << resident - hbm_weight_bytes - local_prefix
                                                - 2*kv_vector_bytes*kv_capacity*layers
            << ",\n  \"staged_capacity_bytes\": " << ((advanced ? staged : route == Route::staged) ? staged_capacity : 0)
-           << ",\n  \"lhb_capacity_bytes\": " << config.lhb_capacity << "\n}\n";
+           << ",\n  \"sram_capacity_bytes\": " << config.sram_capacity
+           << ",\n  \"lhb_capacity_bytes\": " << config.lhb_capacity
+           << ",\n  \"tx_capacity_bytes\": " << config.tx_capacity
+           << ",\n  \"rx_capacity_bytes\": " << config.rx_capacity
+           << ",\n  \"sram_ports\": \"" << (config.sram_write ? "1r1w" : "shared") << "\"\n}\n";
     require(bool(budget.flush()), "Could not write model memory budget");
     std::cout << "READY "
               << (attention_trace_mode ? 15 : attention_resident ? 14 : demand ? 10 :
@@ -3208,8 +3253,30 @@ int model(char** argv, bool grouped_hbm, bool calibrated_attention = false, bool
               << ", \"source\": \"" << gpu_return_source << "\""
               << ", \"delivered_bytes\": " << counts.gpu_return
               << ", \"decode_rate_overrides\": " << decode_return_rates.size() << "}"
+              << ",\n  \"effective_sram\": {\"mode\": \"" << (config.sram_write ? "1r1w" : "shared")
+              << "\", \"read_gbps\": " << config.sram.bytes_per_ns
+              << ", \"write_gbps\": " << config.sram_write.value_or(config.sram).bytes_per_ns
+              << ", \"rx_dedicated_port\": " << (config.rx ? "true" : "false") << "}"
               << ",\n  \"effective_l2_lookup_ns\": " << hardware.l2_lookup
               << ",\n  \"effective_l2_return_gbps\": " << hardware.l2_rate;
+    if (const auto lhb = config.lhb_macros; lhb && config.lhb_capacity && !config.lhb_in_hbm) {
+        const auto peak = lhb->macro_count() * lhb->bytes_per_ns_per_macro();
+        const auto bandwidth = peak * lhb->utilization();
+        resources << ",\n  \"effective_lhb\": {\"mode\": \"banked_1r1w\", \"bank_groups\": " << lhb->bank_groups
+                  << ", \"macros_per_group\": " << lhb->macros_per_group
+                  << ", \"macro_count\": " << lhb->macro_count()
+                  << ", \"macro_width_bits\": " << lhb->macro_width_bits
+                  << ", \"group_line_bytes\": " << lhb->line_bytes()
+                  << ", \"clock_hz\": " << lhb->clock_hz
+                  << ", \"active_ports\": " << 2 * lhb->macro_count()
+                  << ", \"port_budget\": " << lhb->port_budget
+                  << ", \"utilization_numerator\": " << lhb->utilization_numerator
+                  << ", \"utilization_denominator\": " << lhb->utilization_denominator
+                  << ", \"peak_read_gbps\": " << peak << ", \"peak_write_gbps\": " << peak
+                  << ", \"read_gbps\": " << bandwidth << ", \"write_gbps\": " << bandwidth << "}"
+                  << ",\n  \"lhb_macro_wire_read_bytes\": " << counts.lhb_macro_wire_read
+                  << ",\n  \"lhb_macro_wire_write_bytes\": " << counts.lhb_macro_wire_write;
+    }
     if (config.hbm_topology) {
         resources << ",\n  \"hbm_read_bursts\": " << counts.hbm_read_bursts
                   << ",\n  \"hbm_write_bursts\": " << counts.hbm_write_bursts

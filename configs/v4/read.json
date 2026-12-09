@@ -5,7 +5,7 @@
       "latency_ns": 191
     },
     "lhb": {
-      "gbps": 512,
+      "gbps": 256,
       "latency_ns": 0
     },
     "hbf_return": {
@@ -17,11 +17,26 @@
       "gbps": 2800.0,
       "latency_ns": 10.0,
       "max_in_flight": 128
+    }
+  },
+  "sram": {
+    "capacity_bytes": 41943040,
+    "lhb_bytes": 41746432,
+    "tx_bytes": 65536,
+    "rx_bytes": 131072,
+    "lhb_macros": {
+      "bank_groups": 8,
+      "macros_per_group": 6,
+      "macro_width_bits": 256,
+      "clock_hz": 2000000000,
+      "port_budget": 192,
+      "group_line_bytes": 128,
+      "utilization_numerator": 2,
+      "utilization_denominator": 3
     },
-    "rx": {
-      "gbps": 512,
-      "latency_ns": 0,
-      "max_in_flight": 16
+    "write_port": {
+      "gbps": 256,
+      "latency_ns": 0
     }
   },
   "address_qkv_layers": [

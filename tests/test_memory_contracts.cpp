@@ -2,6 +2,7 @@
 #include "systemc_device.hpp"
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -55,6 +56,9 @@ public:
         completions.push_back({id, add_time(now, page ? delay + 3 : delay), !fail || page != 0});
         return Submit::accepted;
     }
+    Submit submit_write(std::uint64_t id, Address page, Time now) override {
+        return submit(id, page, now);
+    }
     std::optional<Time> retry_at() override {
         if (unlock && clock < *unlock) return unlock;
         return {};
@@ -83,6 +87,162 @@ public:
     bool reject = false;
     std::vector<DeviceCompletion> completions;
 };
+
+void sram_ports(const Memory::Observer& observe, bool split) {
+    auto c = configuration();
+    c.sram = {4, 0};
+    if (split) c.sram_write = PortTiming{4, 0};
+    c.tx_capacity = page_bytes;
+    c.sram_capacity += c.tx_capacity;
+    ControlledDevice device;
+    auto oversized = c;
+    oversized.sram_capacity -= page_bytes;
+    expect_error<std::invalid_argument>([&] { Memory invalid(oversized, &device); },
+                                        "SRAM accepted partitions larger than its capacity");
+    Memory local_only(c, nullptr);
+    expect_error<std::invalid_argument>([&] {
+        local_only.writeback_page(0, 0, [](Time, bool) {});
+    }, "Reserved TX capacity enabled writeback without a device");
+
+    std::array<std::optional<Time>, 2> active;
+    std::array<std::vector<std::pair<Time, Time>>, 2> intervals;
+    std::array<Address, 2> transferred{};
+    Memory m(c, &device, [&](const TraceEvent& event) {
+        observe(event);
+        const std::string_view name(event.event);
+        const bool start = name == "sram_port_start" || name == "sram_read_start" || name == "sram_write_start";
+        const bool end = name == "sram_port_end" || name == "sram_read_end" || name == "sram_write_end";
+        if (!start && !end) return;
+        const auto direction = name == "sram_write_start" || name == "sram_write_end" ? 1 : 0;
+        if (start) {
+            check(!active[direction], "Two SRAM transfers overlapped on one port");
+            active[direction] = event.time;
+        } else {
+            check(active[direction].has_value(), "SRAM transfer ended without starting");
+            intervals[direction].emplace_back(*active[direction], event.time);
+            active[direction].reset();
+            transferred[direction] += event.bytes;
+        }
+    });
+    m.register_source(0, 3 * page_bytes);
+    unsigned reads = 0, writes = 0;
+    const auto read = [&](Time, bool ok) { check(ok, "SRAM read failed"); ++reads; };
+    m.read(Route::direct, 0, page_bytes, read);
+    m.run();
+    check(reads == 1, "LHB warmup did not finish");
+    m.read(Route::direct, 0, page_bytes, read);
+    m.read(Route::direct, page_bytes, page_bytes, read);
+    m.read(Route::staged, 2 * page_bytes, page_bytes, read);
+    m.writeback_page(0, 3 * page_bytes, [&](Time, bool ok) { check(ok, "TX writeback failed"); ++writes; });
+    m.run();
+    const auto& counts = m.counters();
+    check(reads == 4 && writes == 1 && counts.lhb_read == 3 * page_bytes && counts.lhb_write == 2 * page_bytes &&
+          counts.rx_read == page_bytes && counts.rx_write == page_bytes &&
+          counts.tx_read == page_bytes && counts.tx_write == page_bytes, "SRAM buffer traffic differs");
+    check(transferred == (split ? std::array<Address, 2>{5 * page_bytes, 4 * page_bytes}
+                                : std::array<Address, 2>{9 * page_bytes, 0}), "Incorrect SRAM port accounting");
+    bool overlap = false;
+    for (const auto& [read_start, read_end] : intervals[0]) {
+        for (const auto& [write_start, write_end] : intervals[1])
+            overlap |= std::max(read_start, write_start) < std::min(read_end, write_end);
+    }
+    check(overlap == split, "SRAM did not provide the configured read/write concurrency");
+}
+
+void lhb_macros(const Memory::Observer& observe, bool working_point) {
+    auto c = configuration();
+    c.lhb_macros = working_point ? LhbMacroConfig{8, 6, 256, 2'000'000'000, 192, 128, 2, 3}
+                                 : LhbMacroConfig{8, 4, 256, 2'000'000'000, 128};
+    const auto& layout = *c.lhb_macros;
+    ControlledDevice device;
+    auto invalid_budget = c;
+    invalid_budget.lhb_macros->port_budget = 2 * layout.macro_count() - 1;
+    expect_error<std::invalid_argument>([&] { Memory invalid(invalid_budget, &device); },
+                                        "LHB accepted a budget below the active port count");
+
+    struct Access { Time start = 0; Time end = 0; Address bytes = 0; };
+    std::vector<std::vector<Access>> reads(layout.macro_count()), writes(layout.macro_count());
+    const auto record = [](std::vector<Access>& events, const TraceEvent& event, bool start) {
+        if (start) {
+            check(events.empty() || (events.back().bytes && events.back().end <= event.time),
+                  "Two transfers shared one macro port at the same time");
+            events.push_back({event.time, 0, 0});
+        } else {
+            check(!events.empty() && !events.back().bytes, "Macro completion had no matching start");
+            events.back().end = event.time;
+            events.back().bytes = event.bytes;
+        }
+    };
+    Memory m(c, &device, [&](const TraceEvent& event) {
+        observe(event);
+        const std::string_view name(event.event);
+        if (name == "lhb_macro_read_start" || name == "lhb_macro_read_end")
+            record(reads.at(event.request_id), event, name == "lhb_macro_read_start");
+        if (name == "lhb_macro_write_start" || name == "lhb_macro_write_end")
+            record(writes.at(event.request_id), event, name == "lhb_macro_write_start");
+    });
+    const Time cycle = working_point ? 750'000 : 500'000;
+    const auto checked = [](Time, bool ok) { check(ok, "LHB read failed"); };
+    m.register_source(0, 2 * page_bytes);
+    m.read(Route::direct, 0, 32, checked);
+    m.run();
+    for (std::size_t macro = 0; macro < writes.size(); ++macro) {
+        const auto& port = writes[macro];
+        const Address beats = working_point ? (macro % 6 < 4 ? 3 : 2) : 4;
+        check(port.size() == 1 && port[0].bytes == beats * 32 && port[0].end - port[0].start == beats * cycle &&
+              port[0].start == writes.front().front().start, "A page did not fill all LHB macros in parallel");
+    }
+    check(reads[0].size() == 1 && reads[0][0].bytes == 32 &&
+          reads[0][0].start >= writes[0][0].end, "Sector read did not wait for page publication");
+    const auto start = m.now();
+    std::array<Time, 4> completed{};
+    const std::array<Address, 4> offsets{0, 16, 32, 128};
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+        m.read(Route::direct, offsets[i], 16, [&, i](Time at, bool ok) {
+            checked(at, ok);
+            completed[i] = at - start;
+        });
+    }
+    m.run();
+    check(completed == std::array<Time, 4>{cycle, 2 * cycle, cycle, cycle},
+          "LHB requests failed to serialize within a macro or overlap across macros");
+    check(reads[1].size() == 1 && reads[layout.macros_per_group].size() == 1,
+          "Sector mapped to the wrong macro or bank group");
+
+    m.read(Route::direct, 31, 2, checked);
+    m.run();
+    check(reads[0].back().bytes == 32 && reads[1].back().bytes == 32 &&
+          reads[0].back().start == reads[1].back().start, "A cross-macro read used the wrong number of beats");
+
+    m.read(Route::direct, 0, 128, checked);
+    m.read(Route::direct, page_bytes, 32, checked);
+    m.run();
+    const auto& hit = reads[0][reads[0].size() - (working_point ? 1 : 2)];
+    const auto& fill = writes[0].back();
+    check(hit.start < fill.start && fill.start < hit.end, "Read and write did not overlap on one macro");
+    const auto& counts = m.counters();
+    check(counts.lhb_read == 258 && counts.lhb_write == 2 * page_bytes &&
+          counts.lhb_macro_wire_read == 384 && counts.lhb_macro_wire_write == 2 * page_bytes,
+          "LHB logical bytes did not match macro wire bytes");
+
+    if (working_point) {
+        const auto issued = m.now();
+        unsigned done = 0;
+        for (unsigned group = 0; group < 8; ++group) {
+            for (unsigned sector = 0; sector < 6; ++sector) {
+                // The first line uses lanes 0–3. The following line of this group starts at lane 4.
+                const Address address = group * 128 + (sector < 4 ? sector * 32 : 1024 + (sector - 4) * 32);
+                m.read(Route::direct, address, 32, [&](Time at, bool ok) {
+                    check(ok && at - issued == 750'000, "LHB missed the 2.048 TB/s working service rate");
+                    ++done;
+                });
+            }
+        }
+        m.run();
+        check(done == 48 && m.counters().lhb_macro_wire_read == 384 + 48 * 32,
+              "The 48-lane working-point test lost transfers");
+    }
+}
 
 void timeline() {
     const auto run_at = [](Time origin) {
@@ -348,6 +508,8 @@ int sc_main(int argc, char** argv) {
     else if (mode == "failure") failure(observe);
     else if (mode == "busy") busy_and_same_time(observe);
     else if (mode == "sdk") real_device(observe);
+    else if (mode == "sram-shared" || mode == "sram-1r1w") sram_ports(observe, mode == "sram-1r1w");
+    else if (mode == "lhb-macros" || mode == "lhb-working-point") lhb_macros(observe, mode == "lhb-working-point");
     else throw std::invalid_argument("Unknown contract test");
     return 0;
 }

@@ -58,6 +58,7 @@ struct Transfer {
     std::function<bool()> background;
     std::optional<ReplicaLocation> replica;
     std::optional<FragmentRef> link;
+    Time wire_time = 0;  // Zero selects the configured byte rate.
 };
 
 struct Port {
@@ -191,25 +192,51 @@ public:
           receive_credits_(config.address_receive_bytes), fill_credits_(config.address_l2_fill_bytes),
           device_credits_(config.device_credits),
           hbm_{config.hbm, "hbm_bus_start", "hbm_bus_end", {}},
-          sram_{config.sram, "sram_port_start", "sram_port_end", {}},
+          sram_{config.sram, config.sram_write ? "sram_read_start" : "sram_port_start",
+                config.sram_write ? "sram_read_end" : "sram_port_end", {}},
+          sram_write_{config.sram_write.value_or(config.sram), "sram_write_start", "sram_write_end", {}},
           gpu_{config.gpu_return, "gpu_return_start", "gpu_return_end", {}},
           rx_{config.rx.value_or(config.sram), "rx_port_start", "rx_port_end", {}},
           hbf_return_{config.hbf_return.value_or(PortTiming{}), "hbf_return_start", "hbf_return_end", {}} {
         const auto local_reserved = config.hbm_local_reserved.value_or(config.hbm_local_bytes);
+        const auto hbm_lhb_bytes = config.lhb_in_hbm ? config.lhb_capacity : 0;
+        const auto sram_lhb_bytes = config.lhb_in_hbm ? 0 : config.lhb_capacity;
         const auto hbm_tx_bytes = config.tx_in_hbm ? config.tx_capacity : 0;
         const auto sram_tx_bytes = config.tx_in_hbm ? 0 : config.tx_capacity;
         if (!valid_port(config.hbm, false) || !valid_port(config.sram, false) ||
+            (config.sram_write && !valid_port(*config.sram_write, false)) ||
             !valid_port(config.gpu_return, true) || !valid_port(rx_.timing, false) ||
             !valid_port(hbf_return_.timing, true) ||
             local_reserved > config.hbm_capacity || local_reserved > config.hbm_local_bytes ||
-            hbm_tx_bytes > config.hbm_capacity - local_reserved ||
-            config.lhb_capacity > config.sram_capacity ||
-            config.rx_capacity > config.sram_capacity - config.lhb_capacity ||
-            sram_tx_bytes > config.sram_capacity - config.lhb_capacity - config.rx_capacity ||
+            hbm_lhb_bytes > config.hbm_capacity - local_reserved || hbm_lhb_bytes % page_bytes ||
+            hbm_tx_bytes > config.hbm_capacity - local_reserved - hbm_lhb_bytes ||
+            sram_lhb_bytes > config.sram_capacity ||
+            config.rx_capacity > config.sram_capacity - sram_lhb_bytes ||
+            sram_tx_bytes > config.sram_capacity - sram_lhb_bytes - config.rx_capacity ||
             !config.address_receive_bytes || !config.address_fragment_bytes || !config.address_l2_fill_bytes ||
-            config.tx_capacity % page_bytes || (config.tx_capacity && !device) ||
+            config.tx_capacity % page_bytes ||
             (device && !config.device_credits)) {
             throw std::invalid_argument("Invalid Hybrid memory configuration");
+        }
+        if (const auto lhb = config.lhb_macros) {
+            const auto macros = lhb->macro_count();
+            const auto width = lhb->macro_width_bytes();
+            const auto line = lhb->line_bytes();
+            if (!macros || macros > std::numeric_limits<unsigned>::max() || macros > lhb->port_budget / 2 ||
+                !width || width > page_bytes || lhb->macro_width_bits % 8 || !lhb->clock_hz ||
+                !line || page_bytes % line || line % width || line / width > lhb->macros_per_group ||
+                (sram_lhb_bytes && macros > sram_lhb_bytes / width))
+                throw std::invalid_argument("Invalid LHB macro geometry or port budget");
+            if (!lhb->utilization_numerator || lhb->utilization_numerator > lhb->utilization_denominator ||
+                lhb->clock_hz > std::numeric_limits<Time>::max() / lhb->utilization_numerator)
+                throw std::invalid_argument("Invalid LHB working utilization or clock rate");
+            const PortTiming timing{lhb->bytes_per_ns_per_macro() * lhb->utilization(), 0};
+            lhb_macro_ports_.reserve(sram_lhb_bytes ? macros : 0);
+            for (unsigned i = 0; sram_lhb_bytes && i < macros; ++i) {
+                lhb_macro_ports_.push_back({
+                    Port{timing, "lhb_macro_read_start", "lhb_macro_read_end", {}, false, 0, {}, i},
+                    Port{timing, "lhb_macro_write_start", "lhb_macro_write_end", {}, false, 0, {}, i}});
+            }
         }
         if (const auto channels = config.hbm_channels) {
             if (!channels->groups || channels->groups > 40 || channels->stripe_bytes < 32 ||
@@ -237,17 +264,20 @@ public:
                     return std::min(advance_limit_, events_.empty() ? no_deadline : events_.top().order.time);
                 });
         }
-        tx_slots_.base = config.lhb_capacity + config.rx_capacity;
+        tx_slots_.base = sram_lhb_bytes + config.rx_capacity;
         const auto staged_pages = page_limit(Route::staged);
-        if (staged_pages || config.hbm_replica_base || hbm_tx_bytes) {
+        if (staged_pages || config.hbm_replica_base || hbm_lhb_bytes || hbm_tx_bytes) {
             const auto end = config.hbm_local_bytes;
             constexpr auto max_address = std::numeric_limits<Address>::max();
             const auto padding = (page_bytes - end % page_bytes) % page_bytes;
             if (padding > max_address - end) throw std::invalid_argument("HBM replica window overflows");
             const auto aligned_end = end + padding;
-            if (hbm_tx_bytes > max_address - aligned_end) throw std::invalid_argument("HBM TX window overflows");
-            if (hbm_tx_bytes) tx_slots_.base = aligned_end;
-            const auto replica_start = aligned_end + hbm_tx_bytes;
+            if (hbm_lhb_bytes > max_address - aligned_end) throw std::invalid_argument("HBM LHB window overflows");
+            if (hbm_lhb_bytes) lhb_slots_.base = aligned_end;
+            const auto tx_start = aligned_end + hbm_lhb_bytes;
+            if (hbm_tx_bytes > max_address - tx_start) throw std::invalid_argument("HBM TX window overflows");
+            if (hbm_tx_bytes) tx_slots_.base = tx_start;
+            const auto replica_start = tx_start + hbm_tx_bytes;
             const auto base = config.hbm_replica_base.value_or(replica_start);
             if (base % page_bytes || base < replica_start || staged_pages > (max_address - base) / page_bytes)
                 throw std::invalid_argument("Invalid HBM replica address window");
@@ -504,8 +534,8 @@ public:
     }
 
     void writeback_page(Address source, Address target, Done done) {
-        if (!config_.tx_capacity || !done || source % page_bytes || target % page_bytes) {
-            throw std::invalid_argument("Hybrid writeback needs TX space, aligned pages and a callback");
+        if (!device_ || !config_.tx_capacity || !done || source % page_bytes || target % page_bytes) {
+            throw std::invalid_argument("Hybrid writeback needs a device, TX space, aligned pages and a callback");
         }
         require_range(source, page_bytes, config_.hbm_local_bytes);
         require_range(target, page_bytes, device_->capacity());
@@ -826,9 +856,63 @@ private:
 
     void enqueue(Port& port, Route route, Address address, Address bytes, std::function<void()> done,
                  std::function<bool()> background = {}, std::optional<ReplicaLocation> replica = {},
-                 std::optional<FragmentRef> link = {}) {
-        port.queue.push_back({route, address, bytes, std::move(done), std::move(background), replica, link});
+                 std::optional<FragmentRef> link = {}, Time wire_time = 0) {
+        port.queue.push_back({route, address, bytes, std::move(done), std::move(background), replica, link, wire_time});
         wake_port(port);
+    }
+
+    void enqueue_lhb(Direction direction, Address address, Address bytes, std::function<void()> done,
+                     std::function<bool()> background, ReplicaLocation replica,
+                     std::optional<FragmentRef> link = {}) {
+        if (lhb_macro_ports_.empty()) {
+            enqueue(sram_port(direction), Route::direct, address, bytes, std::move(done),
+                    std::move(background), replica, link);
+            return;
+        }
+        const auto& layout = *config_.lhb_macros;
+        const auto width = layout.macro_width_bytes();
+        const auto words_per_line = layout.line_bytes() / width;
+        const auto first_word = address / width;
+        const auto words = (address + bytes - 1) / width - first_word + 1;
+        const auto macro_of = [&](Address word) {
+            const auto line = word / words_per_line;
+            const auto group = line % layout.bank_groups;
+            // Pack successive lines within a group across all of its macros.
+            const auto group_word = (line / layout.bank_groups) * words_per_line + word % words_per_line;
+            return group * layout.macros_per_group + group_word % layout.macros_per_group;
+        };
+        const auto offer = [&](Address macro, Address word, Address beats, std::function<void()> complete) {
+            const auto wire_bytes = beats * width;
+            enqueue(lhb_macro_ports_[macro][static_cast<unsigned>(direction)], Route::direct,
+                    word * width, wire_bytes,
+                    [this, direction, wire_bytes, complete = std::move(complete)] {
+                        auto& count = direction == Direction::read ? counters_.lhb_macro_wire_read
+                                                                   : counters_.lhb_macro_wire_write;
+                        count += wire_bytes;
+                        complete();
+                    }, background, replica, link, layout.service_time(beats));
+        };
+        if (words == 1) {
+            offer(macro_of(first_word), first_word, 1, std::move(done));
+            return;
+        }
+        struct MacroGrant { Address first_word = 0, beats = 0; };
+        std::vector<MacroGrant> grants(lhb_macro_ports_.size());
+        Address touched = 0;
+        for (Address i = 0; i < words; ++i) {
+            const auto word = first_word + i;
+            auto& grant = grants[macro_of(word)];
+            if (!grant.beats++) {
+                grant.first_word = word;
+                ++touched;
+            }
+        }
+        auto remaining = std::make_shared<Address>(touched);
+        for (Address macro = 0; macro < grants.size(); ++macro) {
+            const auto& grant = grants[macro];
+            if (grant.beats)
+                offer(macro, grant.first_word, grant.beats, [remaining, done] { if (--*remaining == 0) done(); });
+        }
     }
 
     void enqueue_hbm(Direction direction, Route route, Address address, Address bytes, std::function<void()> done,
@@ -975,7 +1059,8 @@ private:
         auto request = std::move(*next);
         port.queue.erase(next);
         port.busy = true;
-        const auto finish = add_time(now_, transfer_time(request.bytes, port.timing.bytes_per_ns));
+        const auto duration = request.wire_time ? request.wire_time : transfer_time(request.bytes, port.timing.bytes_per_ns);
+        const auto finish = add_time(now_, duration);
         trace(port.service_start, request.route, request.address, request.bytes, port.trace_id, request.replica, request.link);
         auto wire_complete = [this, &port, route = request.route, address = request.address,
                               bytes = request.bytes, replica = request.replica, link = request.link] {
@@ -1037,6 +1122,7 @@ private:
         const auto capacity = route == Route::staged
                                   ? std::min(config_.max_replica_bytes, config_.hbm_capacity -
                                       config_.hbm_local_reserved.value_or(config_.hbm_local_bytes) -
+                                      (config_.lhb_in_hbm ? config_.lhb_capacity : 0) -
                                       (config_.tx_in_hbm ? config_.tx_capacity : 0))
                                   : config_.lhb_capacity;
         return capacity / page_bytes;
@@ -1104,8 +1190,9 @@ private:
                                [done = part.done, location](Time at, bool ok) { done(at, ok, location); }, location, part.link);
             release_replica(part.route, part.page());
         };
-        if (staged) enqueue_hbm(Direction::read, route, target, bytes, ready, {}, location, false, link);
-        else enqueue(sram_, route, target, bytes, ready, {}, location, link);
+        if (staged || config_.lhb_in_hbm)
+            enqueue_hbm(Direction::read, route, target, bytes, ready, {}, location, false, link);
+        else enqueue_lhb(Direction::read, target, bytes, ready, {}, location, link);
     }
 
     void release_replica(Route route, Address page) {
@@ -1340,7 +1427,7 @@ private:
 
     void enqueue_tx(Direction direction, Address slot, std::function<void()> done) {
         if (config_.tx_in_hbm) enqueue_hbm(direction, Route::hbm, slot, page_bytes, std::move(done));
-        else enqueue(sram_, Route::hbm, slot, page_bytes, std::move(done));
+        else enqueue(sram_port(direction), Route::hbm, slot, page_bytes, std::move(done));
     }
 
     void start_writebacks() {
@@ -1483,16 +1570,21 @@ private:
         const auto background_fill = [this, route, page] { return !replicas(route).at(page).required; };
         if (route == Route::direct) {
             counters_.lhb_write += page_bytes;
-            enqueue(sram_, route, location.target_page, page_bytes, [this, route, page] { publish(route, page); },
-                    background_fill, location);
+            auto ready = [this, route, page] { publish(route, page); };
+            if (config_.lhb_in_hbm)
+                enqueue_hbm(Direction::write, route, location.target_page, page_bytes,
+                            std::move(ready), background_fill, location);
+            else
+                enqueue_lhb(Direction::write, location.target_page, page_bytes,
+                            std::move(ready), background_fill, location);
             return;
         }
         // staged 先写入中转 SRAM，再读出并填到 HBM 副本。
         counters_.rx_write += page_bytes;
-        enqueue(rx_port(), route, page, page_bytes, [this, route, page, background_fill, location] {
+        enqueue(rx_port(Direction::write), route, page, page_bytes, [this, route, page, background_fill, location] {
             trace("rx_filled", route, page, page_bytes, 0, location);
             counters_.rx_read += page_bytes;
-            enqueue(rx_port(), route, page, page_bytes, [this, route, page, background_fill, location] {
+            enqueue(rx_port(Direction::read), route, page, page_bytes, [this, route, page, background_fill, location] {
                 counters_.hbm_replica_write += page_bytes;
                 trace("hbm_replica_write_submit", route, page, page_bytes, 0, location);
                 enqueue_hbm(Direction::write, route, location.target_page, page_bytes,
@@ -1507,7 +1599,11 @@ private:
                             [this, page](Route route) { return replicas(route).at(page).required; });
     }
 
-    Port& rx_port() { return config_.rx ? rx_ : sram_; }
+    Port& sram_port(Direction direction) {
+        return direction == Direction::write && config_.sram_write ? sram_write_ : sram_;
+    }
+
+    Port& rx_port(Direction direction) { return config_.rx ? rx_ : sram_port(direction); }
 
     void publish(Route route, Address page) {
         auto& replica = replicas(route).at(page);
@@ -1576,7 +1672,8 @@ private:
         std::vector<std::function<void()>> waiters;
     };
     std::map<Address, DirtyWrite> dirty_writes_;
-    Port hbm_, sram_, gpu_, rx_, hbf_return_;
+    Port hbm_, sram_, sram_write_, gpu_, rx_, hbf_return_;
+    std::vector<std::array<Port, 2>> lhb_macro_ports_;
     std::uint64_t offer_trace_id_ = 0;
     std::uint64_t hbm_arrival_order_ = 0;
     std::vector<HbmChannel> hbm_channels_;
