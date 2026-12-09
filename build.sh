@@ -22,8 +22,9 @@ case "$mode" in
     --test-hbm-groups) target=test_hbm_channel_groups; uses_sdk=false ;;
     --test-writeback) target=test_hbf_writeback_sdk ;;
     --writeback) target=hbf_kv_save_benchmark ;;
+    --kv-hbm-pressure) target=hbf_kv_hbm_pressure ;;
     *)
-        printf 'Usage: %s [--probe|--tag-probe|--test-l2|--test-contracts|--test-gpu|--test-hbm-topology|--test-hbm-groups|--test-writeback|--writeback]\n' "$0" >&2
+        printf 'Usage: %s [--probe|--tag-probe|--test-l2|--test-contracts|--test-gpu|--test-hbm-topology|--test-hbm-groups|--test-writeback|--writeback|--kv-hbm-pressure]\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -56,6 +57,9 @@ fi
 case "$mode" in
     --writeback)
         sources=("$src/writeback/main.cpp" "$src/writeback/writeback.cpp")
+        ;;
+    --kv-hbm-pressure)
+        sources=("$src/experiments/qwen_kv_hbm_pressure.cpp" "$src/memory.cpp" "$src/systemc_device.cpp")
         ;;
     --test-l2|--test-hbm-groups)
         sources=("$repo/tests/$target.cpp" "$src/memory.cpp")

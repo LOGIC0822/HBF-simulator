@@ -44,17 +44,17 @@
     "l2_fill_capacity_B": 4194304,
     "gpu_receiver_capacity_B": 4194304,
     "hbf_return": {
-      "gbps": 128,
+      "gbps": 1527.8,
       "latency_ns": 20,
       "max_in_flight": 8
     },
     "rx": {
-      "gbps": 512,
+      "gbps": 3000,
       "latency_ns": 0,
       "max_in_flight": 16
     },
     "lhb": {
-      "gbps": 512,
+      "gbps": 3000,
       "latency_ns": 0
     },
     "writeback_candidate": "disabled",

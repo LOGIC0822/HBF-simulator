@@ -2,6 +2,7 @@
 #include "systemc_device.hpp"
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -55,6 +56,9 @@ public:
         completions.push_back({id, add_time(now, page ? delay + 3 : delay), !fail || page != 0});
         return Submit::accepted;
     }
+    Submit submit_write(std::uint64_t id, Address page, Time now) override {
+        return submit(id, page, now);
+    }
     std::optional<Time> retry_at() override {
         if (unlock && clock < *unlock) return unlock;
         return {};
@@ -83,6 +87,67 @@ public:
     bool reject = false;
     std::vector<DeviceCompletion> completions;
 };
+
+void sram_ports(const Memory::Observer& observe, bool split) {
+    auto c = configuration();
+    c.sram = {4, 0};
+    if (split) c.sram_write = PortTiming{4, 0};
+    c.tx_capacity = page_bytes;
+    c.sram_capacity += c.tx_capacity;
+    ControlledDevice device;
+    auto oversized = c;
+    oversized.sram_capacity -= page_bytes;
+    expect_error<std::invalid_argument>([&] { Memory invalid(oversized, &device); },
+                                        "SRAM accepted partitions larger than its capacity");
+    Memory local_only(c, nullptr);
+    expect_error<std::invalid_argument>([&] {
+        local_only.writeback_page(0, 0, [](Time, bool) {});
+    }, "Reserved TX capacity enabled writeback without a device");
+
+    std::array<std::optional<Time>, 2> active;
+    std::array<std::vector<std::pair<Time, Time>>, 2> intervals;
+    std::array<Address, 2> transferred{};
+    Memory m(c, &device, [&](const TraceEvent& event) {
+        observe(event);
+        const std::string_view name(event.event);
+        const bool start = name == "sram_port_start" || name == "sram_read_start" || name == "sram_write_start";
+        const bool end = name == "sram_port_end" || name == "sram_read_end" || name == "sram_write_end";
+        if (!start && !end) return;
+        const auto direction = name == "sram_write_start" || name == "sram_write_end" ? 1 : 0;
+        if (start) {
+            check(!active[direction], "Two SRAM transfers overlapped on one port");
+            active[direction] = event.time;
+        } else {
+            check(active[direction].has_value(), "SRAM transfer ended without starting");
+            intervals[direction].emplace_back(*active[direction], event.time);
+            active[direction].reset();
+            transferred[direction] += event.bytes;
+        }
+    });
+    m.register_source(0, 3 * page_bytes);
+    unsigned reads = 0, writes = 0;
+    const auto read = [&](Time, bool ok) { check(ok, "SRAM read failed"); ++reads; };
+    m.read(Route::direct, 0, page_bytes, read);
+    m.run();
+    check(reads == 1, "LHB warmup did not finish");
+    m.read(Route::direct, 0, page_bytes, read);
+    m.read(Route::direct, page_bytes, page_bytes, read);
+    m.read(Route::staged, 2 * page_bytes, page_bytes, read);
+    m.writeback_page(0, 3 * page_bytes, [&](Time, bool ok) { check(ok, "TX writeback failed"); ++writes; });
+    m.run();
+    const auto& counts = m.counters();
+    check(reads == 4 && writes == 1 && counts.lhb_read == 3 * page_bytes && counts.lhb_write == 2 * page_bytes &&
+          counts.rx_read == page_bytes && counts.rx_write == page_bytes &&
+          counts.tx_read == page_bytes && counts.tx_write == page_bytes, "SRAM buffer traffic differs");
+    check(transferred == (split ? std::array<Address, 2>{5 * page_bytes, 4 * page_bytes}
+                                : std::array<Address, 2>{9 * page_bytes, 0}), "Incorrect SRAM port accounting");
+    bool overlap = false;
+    for (const auto& [read_start, read_end] : intervals[0]) {
+        for (const auto& [write_start, write_end] : intervals[1])
+            overlap |= std::max(read_start, write_start) < std::min(read_end, write_end);
+    }
+    check(overlap == split, "SRAM did not provide the configured read/write concurrency");
+}
 
 void timeline() {
     const auto run_at = [](Time origin) {
@@ -348,6 +413,7 @@ int sc_main(int argc, char** argv) {
     else if (mode == "failure") failure(observe);
     else if (mode == "busy") busy_and_same_time(observe);
     else if (mode == "sdk") real_device(observe);
+    else if (mode == "sram-shared" || mode == "sram-1r1w") sram_ports(observe, mode == "sram-1r1w");
     else throw std::invalid_argument("Unknown contract test");
     return 0;
 }

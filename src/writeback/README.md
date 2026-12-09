@@ -57,6 +57,20 @@ memory.write_local(hbm_source, page_bytes, [&](Time, bool ok) {
 memory.run();
 ```
 
-`writeback_page()` 接受两个按 4 KiB 对齐的**字节地址**，每次提交一页。写回先占 TX 槽，再依次走 HBM 读和 TX 写、读，完成后与 HBF 读共享 SDK 请求额度。TX 放 SRAM 时，`LHB + RX + TX` 中驻留在 SRAM 的分区必须装进 SRAM 总容量。TX 放 HBM 时，会在本地 HBM 和 LHB 之外预留空间，占用 HBM 容量与端口。
+`writeback_page()` 接受两个按 4 KiB 对齐的**字节地址**，每次提交一页。写回先占 TX 槽，再依次走 HBM 读和 TX 写、读，完成后与 HBF 读共享 SDK 请求额度。TX 默认占用 SRAM，`tx_in_hbm` 可将它移到 HBM。`lhb_in_hbm` 则将 Direct 路径的 LHB 移到 HBM，填入和读出都经过配置的 HBM 控制器。LHB 与 TX 都放到 HBM、RX 容量为 0 时，Direct 回读和页写回可以使用 0 B 的 SRAM。
 
 调用方须在发写回指令前准备源页，并保持源页稳定至回调。目标页有写请求在途时不能登记为读源。收到 ACK 后，可以登记为不可变读源，再用 `Memory::read(Route::direct, ...)` 或 `Route::staged` 模拟读回。不可变读源在该次运行中保留，避免覆盖后仍读到旧的 LHB/HBM 副本。SDK 回调表示设备暂存的接收状态，回读测试覆盖的是时序和字节计数。仓内 [直接调用测试](../../tests/test_systemc_writeback.cpp) 演示了这条路径。
+
+## HBM 压力下写回与回读
+
+原生回放可以在相同 HBM 背景读流量下比较 SRAM 缓冲和 HBM 缓冲。先向已准备好的本地 HBM 页发起写回，等待所有 ACK，然后登记 HBF 源页并发起回读。背景流速率是提供给 HBM 的流量，实际完成字节见结果。该程序的缺省值沿用原独立实验配置。
+
+~~~bash
+bash run_v4.sh build --kv-hbm-pressure
+build/hbf_kv_hbm_pressure roundtrip sram 0 9437184 1500
+build/hbf_kv_hbm_pressure roundtrip hbm 0 9437184 1500
+~~~
+
+依次传入操作（`attention`、`append`、`spill` 或 `roundtrip`）、缓冲位置、热读字节、操作字节和背景读 GB/s。可用 `--sram-layout` 显式设置 SRAM 总量、LHB、TX、RX（单位为字节）、读口与写口带宽（单位为 GB/s）。写口带宽填 0 表示读写共享一个端口。
+
+v4 Worker 的场景读配置支持可选的 `sram` 对象。使用 `capacity_bytes`、`lhb_bytes`、`tx_bytes` 和 `rx_bytes` 分配 4 KiB 对齐的空间。可选的 `write_port` 启用独立写端口。设有专用 `ports.rx` 时，RX 使用该专用端口。配置的容量与端口组织写入 Worker 账本。在线 Qwen 的 KV 写入沿本地 HBM 路径，页写回由原生接口和独立回放触发。

@@ -106,6 +106,10 @@ struct Config {
     Address address_fragment_bytes = page_bytes;
     bool sdk_accept_before_eviction = false;
     Address address_l2_fill_bytes = 4ULL << 20;
+    // Keep the direct path while placing its LHB slots in HBM.
+    bool lhb_in_hbm = false;
+    // With no separate write port, sram supplies both directions.
+    std::optional<PortTiming> sram_write{};
 };
 
 struct Counters {

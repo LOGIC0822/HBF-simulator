@@ -542,13 +542,16 @@ class NativeModel:
     def __init__(self, worker, plan, out, *, max_prefill, kv_slots, placement, route,
                  credits=32, replica_pages=24576, lhb_pages=None,
                  hbm_bytes=DEFAULT_HBM_BYTES, timeout=600):
+        sram = plan.options.sram if plan.options else None
         if lhb_pages is None:
-            lhb_pages = replica_pages
+            lhb_pages = replica_pages if sram is None else sram["lhb_bytes"] // PAGE_BYTES
         if route not in {"hbm", "staged", "direct"} or kv_slots < max_prefill:
             raise ValueError("Invalid Qwen3 route or KV capacity")
-        if (min(credits, replica_pages, lhb_pages, hbm_bytes) <= 0
+        if (min(credits, replica_pages, hbm_bytes) <= 0 or lhb_pages < 0
                 or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("Native worker limits must be positive and finite")
+        if sram is not None and lhb_pages * PAGE_BYTES + sram["rx_bytes"] + sram["tx_bytes"] > sram["capacity_bytes"]:
+            raise ValueError("LHB, TX and RX exceed SRAM capacity with the LHB page override")
         if len(set(placement)) != len(placement) or any(not 0 <= i < LAYERS for i in placement):
             raise ValueError("Invalid QKV placement")
         config = plan.layout("prefill", max_prefill)
