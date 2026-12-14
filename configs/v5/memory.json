@@ -1,0 +1,5 @@
+{
+  "hbm_group_mapping": "xor",
+  "gpu_return_min_fragment_B": 32,
+  "l2_fill_bytes_per_slice": 4096
+}

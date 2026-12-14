@@ -1,0 +1,178 @@
+--- a/sglang_simulator/time_predictor/base.py
++++ b/sglang_simulator/time_predictor/base.py
+@@ -95,3 +95,8 @@
+     def reset_metrics(self) -> None:
+         """Reset predictor-specific metrics after a profile flush."""
+         return None
++
++
++class ScheduledStepPredictor(InferTimePredictor):
++    """Predictors that consume request identity, tokens, KV slots and simulated time."""
++    serve_requests = False
+--- a/sglang_simulator/time_predictor/hybrid_whitebox.py
++++ b/sglang_simulator/time_predictor/hybrid_whitebox.py
+@@ -3,11 +3,11 @@
+ import math
+ from pathlib import Path
+ 
+-from sglang_simulator.time_predictor.base import InferTimePredictor
++from sglang_simulator.time_predictor.base import ScheduledStepPredictor
+ from sglang_simulator.time_predictor.hybrid_read import FS_PER_SECOND, seconds_to_fs
+ 
+ 
+-class WhiteboxHybridPredictor(InferTimePredictor):
++class WhiteboxHybridPredictor(ScheduledStepPredictor):
+     def __init__(self, baseline, *, settings, out: Path):
+         super().__init__(baseline.model, baseline.hw, baseline.config)
+         profile = None
+--- a/sglang_simulator/simulation/sglang/scheduler.py
++++ b/sglang_simulator/simulation/sglang/scheduler.py
+@@ -32,7 +32,7 @@
+ from sglang_simulator.time_predictor import ScheduleBatch as SimulationScheduleBatch
+ from sglang_simulator.time_predictor import ScheduleRequest
+ from sglang_simulator.time_predictor.hybrid_read import FS_PER_SECOND, HybridReadPredictor
+-from sglang_simulator.time_predictor.hybrid_whitebox import WhiteboxHybridPredictor
++from sglang_simulator.time_predictor.base import ScheduledStepPredictor
+ from sglang_simulator.utils import get_logger
+ from sglang_simulator.utils.json import CustomJsonEncoder
+ 
+@@ -83,6 +83,13 @@
+             req_infos.before_adder_device_hit_len = req.prefix_len
+             req_infos.final_host_hit_len = req.host_hit_length
+ 
++            predictor = C_SchedulerHook.INFERENCE_PREDICTOR
++            if hasattr(predictor, "allow_prefill") and not predictor.allow_prefill(
++                req.rid, [item.rid for item in self.can_run_list], StateManager.get_global_clock()
++            ):
++                # Keep the head request queued. Retry after the next device fence.
++                from sglang.srt.managers.schedule_policy import AddReqResult
++                return AddReqResult.OTHER
+             return original_add_one_req(self, *args, **kwargs)
+ 
+         target.add_one_req = wrapped_add_one_req
+@@ -364,7 +371,9 @@
+                     server_args=self.server_args,
+                 )
+                 whitebox = C_SchedulerHook.INFERENCE_PREDICTOR
+-                if isinstance(whitebox, WhiteboxHybridPredictor) and whitebox.serve_requests:
++                if hasattr(whitebox, "seed_prefix"):
++                    whitebox.seed_prefix(self)
++                if isinstance(whitebox, ScheduledStepPredictor) and whitebox.serve_requests:
+                     def release_native_with(method):
+                         def release(req, **options):
+                             result = method(req, **options)
+@@ -520,7 +522,13 @@
+                 [req.start_send_idx for req in batch.reqs] if record_early_sends else []
+             )
+ 
+-            ret = original_run_batch(self, *args, **kwargs)
++            settings = ConfigManager._get_raw_config().get("hybrid_read") or {}
++            if settings.get("mode") == "v5" and settings.get("batch_outputs"):
++                from v5ir.workload import bind_samples
++                with bind_samples(settings["batch_outputs"], batch.reqs):
++                    ret = original_run_batch(self, *args, **kwargs)
++            else:
++                ret = original_run_batch(self, *args, **kwargs)
+ 
+             if record_early_sends:
+                 # SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX sends a cached
+@@ -537,7 +545,7 @@
+                 simulation_batch = SimulationScheduleBatch(reqs=[])
+                 predictor = C_SchedulerHook.INFERENCE_PREDICTOR
+                 request_slices = None
+-                if (isinstance(predictor, WhiteboxHybridPredictor) and predictor.serve_requests
++                if (isinstance(predictor, ScheduledStepPredictor) and predictor.serve_requests
+                         and (batch.forward_mode.is_extend() or batch.forward_mode.is_decode())):
+                     if batch.forward_mode.is_decode():
+                         request_slices = [("decode", 1, seq_len - 1) for seq_len in batch.seq_lens_cpu.tolist()]
+@@ -575,13 +583,15 @@
+                     StateManager.inc_iteration()
+                     pred_start = time.perf_counter()
+                     predictor = C_SchedulerHook.INFERENCE_PREDICTOR
+-                    if isinstance(predictor, (HybridReadPredictor, WhiteboxHybridPredictor)):
++                    if isinstance(predictor, (HybridReadPredictor, ScheduledStepPredictor)):
+                         kwargs = {}
+-                        if isinstance(predictor, WhiteboxHybridPredictor):
++                        if isinstance(predictor, ScheduledStepPredictor):
+                             if batch.out_cache_loc is None:
+                                 raise ValueError("Hybrid whitebox requires SGLang's allocated KV slots")
+                             kwargs["kv_slots"] = tuple(batch.out_cache_loc.tolist())
+                             if predictor.serve_requests:
++                                if hasattr(predictor, "verify_history"):
++                                    predictor.verify_history(batch)
+                                 kwargs["request_slices"] = request_slices
+                                 kwargs["token_ids"] = tuple(
+                                     tuple(req.output_ids[-1:]) if phase == "decode"
+@@ -609,7 +619,7 @@
+                         time.sleep(abs(predicted_latency))
+                         now = time.time()
+                         forward_latency = now - StateManager.get_last_real_time_ts()
+-                        if isinstance(predictor, WhiteboxHybridPredictor):
++                        if isinstance(predictor, ScheduledStepPredictor):
+                             forward_latency = predicted_latency
+                         StateManager.set_last_real_time_ts(now)
+                     else:
+@@ -649,7 +659,7 @@
+ 
+                 StateManager.step_global_clock(visible_l2_load_dur)
+                 predictor = C_SchedulerHook.INFERENCE_PREDICTOR
+-                if isinstance(predictor, WhiteboxHybridPredictor) and visible_l2_load_dur == 0:
++                if isinstance(predictor, ScheduledStepPredictor) and visible_l2_load_dur == 0:
+                     StateManager.set_global_clock(predictor.last_end / FS_PER_SECOND)
+                 else:
+                     StateManager.step_global_clock(current_inference_dur)
+--- a/sglang_simulator/simulation/manager/config.py
++++ b/sglang_simulator/simulation/manager/config.py
+@@ -233,6 +233,19 @@
+         settings = raw.get("hybrid_read")
+         if settings is None:
+             return predictor
++        if settings.get("mode") == "v5":
++            if (not offline or not cls.ignore_cpu_overhead() or server_args.enable_hierarchical_cache
++                    or server_args.disaggregation_mode != "null" or bool(settings.get("prefix_ids")) == server_args.disable_radix_cache
++                    or server_args.max_running_requests != settings.get("max_running", 1) or not server_args.disable_overlap_schedule
++                    or server_args.page_size != 1):
++                raise ValueError("v5 requires offline non-overlapped scheduling with one-token KV pages")
++            from v5ir.hisim_predictor import V5Predictor
++
++            settings = dict(settings)
++            for key in ("worker", "archive", "compiler", "plans"):
++                settings[key] = cls.resolve_config_relative_path(settings[key])
++            return V5Predictor(predictor, settings=settings, out=Path(Envs.output_dir()))
++
+         if settings.get("mode") == "whitebox":
+             serve_requests = settings.get("serve_requests", False)
+             if type(serve_requests) is not bool:
+--- a/sglang_simulator/simulation/sglang/model_runner.py
++++ b/sglang_simulator/simulation/sglang/model_runner.py
+@@ -124,6 +124,19 @@
+ 
+         def wrapped_sample(self, *args, **kwargs):
+             logits = args[0]
++            # Optional teacher-forced tokens for a matched replay. Sampling has no timing input.
++            settings = ConfigManager._get_raw_config().get("hybrid_read") or {}
++            if settings.get("mode") == "v5" and settings.get("batch_outputs"):
++                from v5ir.workload import samples
++                return torch.tensor(samples(logits.next_token_logits.shape[0]), device=self.device, dtype=torch.int64)
++            if settings.get("mode") == "v5" and settings.get("output_ids") is not None:
++                index = getattr(self, "_v5_sample_index", 0)
++                ids = settings["output_ids"]
++                width = settings.get("sample_width", 1)
++                if logits.next_token_logits.shape[0] != width or index >= len(ids):
++                    raise ValueError(f"v5 sample {index} expected width {width}, got {logits.next_token_logits.shape[0]}")
++                self._v5_sample_index = index + 1
++                return torch.tensor([ids[index]] * width, device=self.device, dtype=torch.int64)
+             return torch.ones(
+                 size=(logits.next_token_logits.shape[0],),
+                 device=self.device,
+--- a/sglang_simulator/simulation/sglang/hook_bootstrap.py
++++ b/sglang_simulator/simulation/sglang/hook_bootstrap.py
+@@ -72,7 +72,7 @@
+         return run_scheduler_process(*args, **kwargs)
+     finally:
+         predictor = scheduler.C_SchedulerHook.INFERENCE_PREDICTOR
+-        if isinstance(predictor, (scheduler.HybridReadPredictor, scheduler.WhiteboxHybridPredictor)):
++        if isinstance(predictor, (scheduler.HybridReadPredictor, scheduler.ScheduledStepPredictor)):
+             # 关闭常驻会话，由原生进程写出最后的累计计数。
+             predictor.close()
+ 

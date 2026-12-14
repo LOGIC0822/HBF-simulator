@@ -1,0 +1,92 @@
+{
+  "gpu": {
+    "sms": 108,
+    "clock_hz": 1410000000,
+    "tensor_flops": 2048,
+    "scalar_ops": 64,
+    "stream_credits": 16,
+    "sm_credits": 32,
+    "gap_cycles": 1,
+    "packet_bytes": 4096,
+    "peer_cycles": 161,
+    "regs": 65536,
+    "shared_B": 167936,
+    "warps": 64,
+    "blocks": 32
+  },
+  "service": {
+    "direction_run_grants": 32,
+    "entry_ns": 928,
+    "immutable_merge_B": 4096,
+    "sfu_per_cycle": 16,
+    "sfu_latency": 18,
+    "shuffle_latency": 24,
+    "barrier_fixed": 33,
+    "barrier_per_warp": 2,
+    "shared_B_per_cycle": 128,
+    "ldsm_latency": 30
+  },
+  "l2": {
+    "capacity_B": 41943040,
+    "ways": 16,
+    "partitions": 2,
+    "slices": 80,
+    "placement": "xor",
+    "replacement": "LRU",
+    "return_organization": "per-slice",
+    "lookup_ns": 193.84100198412696,
+    "slice_GBs": 72.0,
+    "sum_slice_GBs": 5760.0,
+    "fill_slots_per_slice": 64,
+    "readers_per_fill": 16,
+    "descriptors_per_slice": 64,
+    "fill_bytes_per_slice": 4096
+  },
+  "hbm": {
+    "backend": "fast_grouped",
+    "bandwidth_GBs": 1766,
+    "propagation_ns": 191,
+    "groups": 8,
+    "stripe_B": 256,
+    "quantum_B": 256,
+    "queue_entries_per_direction": 32,
+    "read_to_write_ns": 8,
+    "write_to_read_ns": 8,
+    "mapping": "xor",
+    "capacity_B": 85899345920
+  },
+  "gpu_return": {
+    "gbps": 2800.0,
+    "latency_ns": 10.0,
+    "max_in_flight": 876
+  },
+  "hybrid": {
+    "immutable_page_B": 4096,
+    "device_credits": 32,
+    "rx_capacity_B": 131072,
+    "l2_fill_capacity_B": 4194304,
+    "gpu_receiver_capacity_B": 4194304,
+    "hbf_return": {
+      "gbps": 1527.8,
+      "latency_ns": 20,
+      "max_in_flight": 8
+    },
+    "rx": {
+      "gbps": 3000,
+      "latency_ns": 0,
+      "max_in_flight": 16
+    },
+    "lhb": {
+      "gbps": 3000,
+      "latency_ns": 0
+    },
+    "lhb_capacity_B": 33554432,
+    "replica_capacity_B": 33554432,
+    "sram_capacity_B": null,
+    "hbf_capacity_B": null,
+    "kv_writeback": "off",
+    "kv_async": false,
+    "kv_offload": false,
+    "tx_capacity_B": null
+  }
+}

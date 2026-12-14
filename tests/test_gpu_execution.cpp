@@ -332,6 +332,37 @@ void hbm_quantum(const Memory::Observer& trace, std::string_view mode) {
               "Fast HBM did not yield its long read to both short reads and the write");
 }
 
+void slice_byte_credits(const Memory::Observer& trace) {
+    // 64 B is in flight. A 128 B head blocks the next 64 B read. Cancelling
+    // the head must release the descriptor and admit that read immediately.
+    auto cfg=config();
+    cfg.hbm.propagation=40*fs_per_ns;
+    GpuReplaySupply supply(cfg,nullptr,Route::hbm,1,1,trace,0,true);
+    GpuL2SliceTiming limits{std::nullopt,false,4,2,4};
+    limits.fill_bytes_per_slice=128;
+    GpuL2 cache(page_bytes,1,256,supply,false,false,true,{},0,false,limits);
+    GpuCacheStats stats{};
+    unsigned completed=0,cancelled=0;
+    auto done=[&](double){ ++completed; };
+    cache.read({Route::hbm,0,64},false,stats,done);
+    auto id=cache.read_tracked({Route::hbm,128,128},stats,[&](Time,RequestStatus s) {
+        check(s==RequestStatus::cancelled,"Cancelled fill reached HBM"); ++cancelled;
+    });
+    cache.read({Route::hbm,256,64},false,stats,done);
+    supply.schedule_fs(5*fs_per_ns,EventPhase::notify,[&] {
+        check(cache.peak_fills()==1 && cache.peak_fill_bytes()==64 &&
+              cache.descriptors_in_use()==3,"Slice byte cap or FIFO bypassed");
+        check(cache.cancel_read(id),"Could not cancel blocked head");
+        check(cache.peak_fills()==2 && cache.peak_fill_bytes()==128,"Freed space was not reused");
+    });
+    supply.drain();
+    check(cancelled==1 && completed==2 && !cache.descriptors_in_use() &&
+          supply.counters().hbm_local_read==128,"Fill space leaked after cancellation");
+    cache.read({Route::hbm,128,128},false,stats,done);
+    supply.drain();
+    check(completed==3 && supply.counters().hbm_local_read==256,"Fill bytes not reusable");
+}
+
 void cross_slice(const Memory::Observer& trace) {
     GpuReplaySupply supply(config(), nullptr, Route::hbm, 1, 1, trace, 0, true);
     GpuL2Geometry geometry{2, 16, 0x122000};
@@ -881,6 +912,7 @@ int sc_main(int argc, char** argv) {
     else if (mode == "hbm-matched-sweep") hbm_matched_sweep(trace);
     else if (mode == "hbm-quantum" || mode == "hbm-reference" || mode == "hbm-whole") hbm_quantum(trace, mode);
     else if (mode == "slices") cross_slice(trace);
+    else if (mode == "l2-fill-bytes") slice_byte_credits(trace);
     else if (mode == "hbm") compare_hbm_backends(trace);
     else if (mode == "l2-failure") l2_failed_fill(trace);
     else if (mode == "busy") busy_replica(trace);

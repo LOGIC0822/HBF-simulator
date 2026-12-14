@@ -1,0 +1,12 @@
+{
+  "direction_run_grants": 32,
+  "entry_ns": 928,
+  "immutable_merge_B": 4096,
+  "sfu_per_cycle": 16,
+  "sfu_latency": 18,
+  "shuffle_latency": 24,
+  "barrier_fixed": 33,
+  "barrier_per_warp": 2,
+  "shared_B_per_cycle": 128,
+  "ldsm_latency": 30
+}

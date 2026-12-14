@@ -50,6 +50,120 @@ struct Event {
     }
 };
 
+// Host storage only. These FIFOs grow on demand and impose no device
+// capacity. A push may relocate entries. Move any callback out before
+// dispatch, and never hold a queue reference across a callback.
+template<class T>
+class ReplayFifo {
+    std::vector<T> data_;
+    std::size_t head_=0, size_=0;
+
+    void grow() {
+        if (size_>data_.max_size()/2) throw std::length_error("Replay queue overflow");
+        std::vector<T> next(size_ ? size_*2 : 16);
+        for (std::size_t i=0;i<size_;++i) next[i]=std::move((*this)[i]);
+        head_=0;
+        data_.swap(next);
+    }
+public:
+    bool empty() const { return !size_; }
+    std::size_t size() const { return size_; }
+    const T& operator[](std::size_t i) const { return data_[(head_+i)&(data_.size()-1)]; }
+    T& operator[](std::size_t i) { return data_[(head_+i)&(data_.size()-1)]; }
+    T& front() { return data_[head_]; }
+    const T& back() const { return (*this)[size_-1]; }
+    void push_back(T item) {
+        if (size_==data_.size()) grow();
+        (*this)[size_++]=std::move(item);
+    }
+    // Only used after the payload has been moved out.
+    void pop_front() {
+        head_=(head_+1)&(data_.size()-1);
+        --size_;
+    }
+};
+
+// Fixed-latency pipelines often enqueue strictly ordered completions. Keep
+// monotone runs outside the heap. A late insertion uses the regular heap.
+// The lane is just a hint: no rounding of timestamps or change of tie order.
+class FutureEvents {
+    using Heap = std::priority_queue<Event, std::vector<Event>, std::greater<Event>>;
+    Heap heap_;
+    // Compare two cached lane winners after a pop. Rebind the head on
+    // each push because a ring can grow while its previous head is live.
+    std::array<ReplayFifo<Event>,4> lanes_;
+    std::array<const Event*,4> heads_{};
+    std::array<unsigned,2> best_{0,2};
+    unsigned first_=0;
+
+    unsigned earlier(unsigned i,unsigned j) const {
+        const auto* a=heads_[i];
+        const auto* b=heads_[j];
+        return !a || (b && *a>*b) ? j : i;
+    }
+    void update(unsigned i) {
+        heads_[i]=lanes_[i].empty() ? nullptr : &lanes_[i].front();
+        const auto pair=i/2;
+        best_[pair]=earlier(2*pair,2*pair+1);
+        first_=earlier(best_[0],best_[1]);
+    }
+    bool heap_first() const {
+        return !heads_[first_] || (!heap_.empty() && *heads_[first_]>heap_.top());
+    }
+public:
+    bool empty() const { return !heads_[first_] && heap_.empty(); }
+    const Event& top() const { return heap_first() ? heap_.top() : *heads_[first_]; }
+    void pop() {
+        if (heap_first()) return heap_.pop();
+        lanes_[first_].pop_front();
+        update(first_);
+    }
+    void push(Event event, Time now, bool batch) {
+        if (batch && event.order.phase==EventPhase::publish) {
+            // Short wire, slice, GPU receiver and HBM completion latencies.
+            const auto lag=event.order.time-now;
+            const unsigned i=(lag>=fs_per_ns)+(lag>=8*fs_per_ns)+(lag>=128*fs_per_ns);
+            auto& lane=lanes_[i];
+            const bool empty=lane.empty();
+            if (empty || !(lane.back()>event)) {
+                lane.push_back(std::move(event));
+                if (empty) update(i);
+                else heads_[i]=&lane.front();
+                return;
+            }
+        }
+        heap_.push(std::move(event));
+    }
+};
+
+// Event callbacks carry only two pointers (owner + slot). Slots live in
+// the replay instance and are recycled after pickup, before notifications
+// can submit more work. Unfinished callbacks remain owned by the calendar.
+template<class T>
+class PendingPool {
+public:
+    struct Slot { T data; Slot* next; };
+    Slot* put(T item) {
+        if (!free_) {
+            storage_.push_back({std::move(item),nullptr});
+            return &storage_.back();
+        }
+        auto* slot=free_;
+        free_=slot->next;
+        slot->next=nullptr;
+        slot->data=std::move(item);
+        return slot;
+    }
+    T take(Slot* slot) {
+        slot->next=free_;
+        free_=slot;
+        return std::move(slot->data);
+    }
+private:
+    std::deque<Slot> storage_;
+    Slot* free_=nullptr;
+};
+
 struct Transfer {
     Route route;
     Address address;
@@ -74,9 +188,22 @@ struct Port {
 
 using Direction = HbmDirection;
 
+struct LocalDelivery {
+    ReadSpan span;
+    CreditPool::Ticket ticket;
+    Memory::ReadFragment ready;
+};
+using LocalSlot = PendingPool<LocalDelivery>::Slot;
+
 struct ChannelTransfer {
     std::uint64_t order;
-    Transfer transfer;
+    // Only handles move on admission, backpressure and selection. Local
+    // fills already own the address, credit and callback in pending_local_.
+    PendingPool<Transfer>::Slot* full;
+    LocalSlot* local = nullptr;
+    bool demand() const {
+        return local || !full->data.background || !full->data.background();
+    }
 };
 
 struct HbmChannel {
@@ -85,7 +212,11 @@ struct HbmChannel {
     std::array<std::deque<ChannelTransfer>, 2> upstream;
     std::optional<Direction> last_direction{};
     Time last_wire_end = 0;
+    unsigned contested_grants = 0;
     bool turn_wakeup = false;
+    Address width = 0;
+    Time duration = 0;
+    HbmChannel* next_wire = nullptr;  // Only one active grant per channel.
 };
 
 bool valid_port(PortTiming timing, bool allow_zero_rate) {
@@ -219,6 +350,7 @@ public:
         }
         if (const auto channels = config.hbm_channels) {
             if (!channels->groups || channels->groups > 40 || channels->stripe_bytes < 32 ||
+                (channels->xor_stripes && (channels->groups & (channels->groups - 1))) ||
                 channels->stripe_bytes > page_bytes || page_bytes % channels->stripe_bytes ||
                 channels->service_quantum_bytes % 32)
                 throw std::invalid_argument("HBM channel groups require a sector-aligned stripe dividing a page");
@@ -240,7 +372,8 @@ public:
                 }, observer_ ? Observer([this](const TraceEvent& event) { emit(event); }) : Observer{},
                 [this] {
                     if (!accepted_.empty() || device_busy_) return now_;
-                    return std::min(advance_limit_, events_.empty() ? no_deadline : events_.top().order.time);
+                    return std::min(advance_limit_, tick_mask_ ? now_ :
+                                    next_future_time());
                 });
         }
         tx_slots_.base = sram_lhb_bytes + config.rx_capacity;
@@ -281,25 +414,144 @@ public:
             throw std::logic_error("Hybrid same-tick event rounds did not make progress");
         if (sequence_ == std::numeric_limits<std::uint64_t>::max())
             throw std::overflow_error("Hybrid event sequence exhausted");
-        events_.push({{at, round, phase}, sequence_++, std::move(action)});
+        ++counters_.scheduled_events;
+        Event e{{at,round,phase},sequence_++,std::move(action)};
+        // Same-tick arbitration cannot interleave two strictly future
+        // publishes. A future insertion, including a GPU return, ends a run.
+        if (at>now_) future_stamp_=sequence_;
+        if (config_.batch_service && last_event_ && last_event_->time==at) {
+            // Only the current and following rounds can be active. Each phase
+            // appends in sequence order and competes with the future heap.
+            const unsigned lane = 3*(round%2)+static_cast<unsigned>(phase);
+            tick_queues_[lane].push_back(std::move(e));
+            tick_mask_ |= 1u << lane;
+            ++counters_.same_tick_events;
+        } else events_.push(std::move(e),now_,config_.batch_service);
     }
 
-    void run(Time deadline) {
+    bool schedule_or_join(std::uint64_t& previous,std::function<void()> arbitrate) {
+        // A matching token is safe only at the tail of this exact round.
+        // A callback already popped from its lane cannot gain new members.
+        if (bulk_drain_ && last_event_ && last_event_->phase!=EventPhase::arbitrate) {
+            const auto phase=static_cast<unsigned>(EventPhase::arbitrate);
+            const auto& lane=tick_queues_[3*(last_event_->round%2)+phase];
+            if (previous && !lane.empty() && lane.back().sequence+1==previous &&
+                lane.back().order.round==last_event_->round) {
+                ++counters_.batched_descriptor_wakes;
+                return false;
+            }
+        }
+        schedule(now_,EventPhase::arbitrate,std::move(arbitrate));
+        previous=sequence_;
+        return true;
+    }
+
+    bool enter_idle_arbitration() {
+        if (!config_.batch_service || observer_ || !isolated_publish()) return false;
+        last_event_->phase=EventPhase::arbitrate;
+        return true;
+    }
+
+    // 没有已接收事务、等待重试或设备忙信号时，SDK 不会先于本地事件产生回调。
+    // 任一回调都可能重新提交 HBF 工作，连续推进前必须再次判断。
+    bool local_only() const {
+        return !device_ || (config_.speed_idle_sdk && config_.batch_service && !observer_ &&
+            accepted_.empty() && !device_busy_ && !retry_scheduled_ &&
+            writebacks_.empty() && flights_.empty() && returning_.empty());
+    }
+
+    bool quiet_through(Time through) const {
+        return config_.batch_service && !observer_ && local_only() && !tick_mask_ &&
+               through<=advance_limit_ && next_future_time()>through;
+    }
+
+    // Nested waits inside a consumer callback also need their own boundary.
+    struct DrainScope {
+        bool& flag;
+        bool previous;
+        explicit DrainScope(bool& mode) : flag(mode), previous(mode) {}
+        ~DrainScope() { flag=previous; }
+    };
+
+    void run(Time deadline,const std::function<bool()>& retired={}) {
         if (deadline < now_) throw std::invalid_argument("Hybrid time cannot move backwards");
-        while (advance_one(deadline)) {}
+        DrainScope restore(bulk_drain_);
+        bulk_drain_=deadline==no_deadline && config_.batch_service && !observer_ && !topology_;
+        // 最后一个同刻回调可能刚启动 TX。连续处理完一批回调后也要检查
+        // GPU 退役条件，避免误把尚在自主推进的 TX 算进内核间的排空时间。
+        const auto gpu_done=[&] {
+            return retired && !writebacks_.empty() && !tick_mask_ && next_future_time()>now_ &&
+                retired() && dirty_writes_.empty() && flights_.empty() && returning_.empty() &&
+                !pending_pages() && address_requests_.empty() && l2_returns_.empty() &&
+                fill_queue_.empty() && gpu_deliveries_.empty() && !fill_credits_.used() &&
+                !receive_credits_.used() && accepted_.size()==accepted_writes_;
+        };
+        while (advance_one(deadline)) {
+            if (gpu_done()) return;
+            // Once all future-queue entries due at now_ have been dispatched,
+            // every new same-tick event goes to a phase lane. Drain the lanes
+            // in round order without polling the future queue for each action.
+            // run_until still checks its caller's predicate after every event.
+            if (tick_mask_ && local_only() && next_future_time()>now_) {
+                do {
+                    const auto i=next_tick_lane();
+                    auto& lane=tick_queues_[i];
+                    last_event_=lane.front().order;
+                    auto action=std::move(lane.front().action);
+                    lane.pop_front();
+                    if (lane.empty()) tick_mask_ &= ~(1u<<i);
+                    action();
+                } while (tick_mask_ && local_only());
+                if (gpu_done()) return;
+            }
+        }
         if (deadline != no_deadline) {
             now_ = deadline;
         } else if (!flights_.empty() || !returning_.empty() || !writebacks_.empty() ||
-                   pending_pages() || !accepted_.empty() || !address_requests_.empty() || !l2_returns_.empty()) {
+                   pending_pages() || !accepted_.empty() || !address_requests_.empty() || !l2_returns_.empty() ||
+                   !fill_queue_.empty() || !gpu_deliveries_.empty() || fill_credits_.used() || receive_credits_.used()) {
             throw std::logic_error("Hybrid requests cannot progress: " + waiting_resources());
         }
     }
 
     void run_until(const std::function<bool()>& completed) {
+        DrainScope restore(bulk_drain_);
+        bulk_drain_=false;
         while (!completed()) {
             if (!advance_one(no_deadline))
                 throw std::logic_error("No event can finish the Hybrid consumer: " + waiting_resources());
         }
+    }
+
+    void release_source_page(Address page) {
+        auto it=sources_.upper_bound(page);
+        if (page%page_bytes || it==sources_.begin() || page>=std::prev(it)->second.valid_end ||
+            flights_.count(page) || returning_.count(page) || writebacks_.count(page))
+            throw std::logic_error("Unknown or in-flight KV page");
+        --it;
+        for (auto route : {Route::direct,Route::staged}) {
+            auto& pool=replicas(route);
+            auto entry=pool.find(page);
+            if (pending(route).pages.count(page) || (entry!=pool.end() &&
+                (entry->second.state!=PageState::ready || entry->second.readers ||
+                 !entry->second.waiting.empty())))
+                throw std::logic_error("Cannot recycle a live Hybrid replica");
+        }
+        for (auto route : {Route::direct,Route::staged}) {
+            auto& pool=replicas(route);
+            auto entry=pool.find(page);
+            if (entry==pool.end()) continue;
+            const auto location=entry->second.location;
+            if (!evictable(route).erase({entry->second.last_use,page}))
+                throw std::logic_error("Reclaimed replica missing from LRU");
+            if (replica_evicted_) replica_evicted_(location);
+            slots(route).release(location.target_page);
+            pool.erase(entry);
+        }
+        const auto [base,source]=*it;
+        sources_.erase(it);
+        if (page>base) sources_.emplace(base,Source{page,page});
+        if (page+page_bytes<source.valid_end) sources_.emplace(page+page_bytes,source);
     }
 
     void register_source(Address base, Address valid_bytes) {
@@ -361,10 +613,60 @@ public:
         return true;
     }
 
+    bool queue_fill(Route route, ReadSpan span, ReadFragment& ready) {
+        if (!config_.batch_service || observer_ || !ready || !span.bytes ||
+            span.bytes > std::min({config_.address_fragment_bytes, config_.address_l2_fill_bytes,
+                                   page_bytes - span.address % page_bytes})) return false;
+        if (route == Route::hbm) require_range(span.address,span.bytes,config_.hbm_local_bytes);
+        else require_source(route,span.address,span.bytes);
+        const auto id = new_request_id();
+        address_waiters_.push_back(id);
+        fill_queue_.push_back({id,route,span,std::move(ready)});
+        ++counters_.packed_fills;
+        wake_address_requests();
+        return true;
+    }
+
     void return_from_l2(Route route, Address address, Address bytes, Done done) {
         if (!bytes || !done) throw std::invalid_argument("An L2 response needs data and a receiver");
         l2_returns_.push_back({route, address, bytes, std::move(done)});
         wake_address_requests();
+    }
+
+    void schedule_l2_return(Time at, Route route, Address address, Address bytes, Done done) {
+        if (!bytes || !done) throw std::invalid_argument("An L2 response needs data and a receiver");
+        auto* slot=pending_returns_.put({route,address,bytes,std::move(done)});
+        // Never cross an intervening future insertion or append to a
+        // current-tick slot, which may have already been recycled.
+        if (bulk_drain_ && at>now_ && at==return_tail_.at && future_stamp_==return_tail_.stamp) {
+            return_tail_.last->next=slot;
+            return_tail_.last=slot;
+            ++counters_.batched_slice_rows;
+            return;
+        }
+        schedule(at,EventPhase::publish,[this,slot] {
+            if (slot->next) {
+                // As with separate simultaneous publishes, no row can get
+                // receiver space until the whole publish phase has ended.
+                for (auto* row=slot;row;) {
+                    auto* next=row->next;
+                    l2_returns_.push_back(pending_returns_.take(row));
+                    row=next;
+                }
+                wake_address_requests();
+                return;
+            }
+            auto row=pending_returns_.take(slot);
+            // Only skip the pump when this would be the sole arbitration.
+            if (project_returns() && !address_pump_pending_ && l2_returns_.empty() &&
+                address_waiters_.empty() && row.bytes<=receive_credits_.available() && isolated_publish()) {
+                last_event_->phase=EventPhase::arbitrate;
+                const auto ticket=*receive_credits_.reserve(row.bytes,new_request_id());
+                counters_.gpu_return+=row.bytes;
+                reserve_gpu_return(row.bytes,std::move(row.done),ticket);
+            } else return_from_l2(row.route,row.address,row.bytes,std::move(row.done));
+        });
+        if (bulk_drain_) return_tail_={at,future_stamp_,slot};
     }
 
     void read_ranges(Route route, std::vector<ReadSpan> ranges, ReadDone done, ReadFragment fragment = {}) {
@@ -535,7 +837,7 @@ public:
     void set_resource_wakeup(std::function<void()> callback) { resource_wakeup_ = std::move(callback); }
 
     void set_hbm_gpu_return_rate(double bytes_per_ns) {
-        if (device_ || gpu_.busy || gpu_.in_flight || !gpu_.queue.empty() ||
+        if (device_ || gpu_.busy || gpu_.in_flight || !gpu_.queue.empty() || !gpu_deliveries_.empty() ||
             (config_.hbm_topology && config_.hbm_topology->effective_read_service) ||
             !std::isfinite(bytes_per_ns) || bytes_per_ns < 0)
             throw std::invalid_argument("HBM-only return adjustment requires a drained GPU port");
@@ -551,6 +853,13 @@ public:
     }
 
 private:
+    struct GpuDelivery {
+        Done done;
+        CreditPool::Ticket receiver;
+        std::uint64_t sequence;
+        Time arrival;
+    };
+
     struct L2Return {
         Route route;
         Address address, bytes;
@@ -619,6 +928,11 @@ private:
             waiting.bytes -= bytes;
             if (tail) l2_returns_.pop_front();
             else waiting.address += bytes;
+            if (project_returns()) {
+                counters_.gpu_return+=bytes;
+                reserve_gpu_return(bytes,std::move(done),ticket);
+                continue;
+            }
             trace_return_credit("l2_receiver_accept", route, address, ticket);
             return_to_gpu(route, address, bytes, [this, route, address, done = std::move(done), ticket](Time at, bool ok) {
                 receive_credits_.release(ticket);
@@ -642,6 +956,79 @@ private:
         return endpoint == ReadEndpoint::l2_fill ? CreditResource::l2_fill_bytes : CreditResource::receiver_bytes;
     }
 
+    struct PackedFill {
+        std::uint64_t id;
+        Route route;
+        ReadSpan span;
+        ReadFragment ready;
+    };
+
+    void publish_local(PendingPool<LocalDelivery>::Slot* slot) {
+        auto delivery=pending_local_.take(slot);
+        fill_credits_.release(delivery.ticket);
+        delivery.ready(delivery.span,now_,true,{});
+        if (!address_waiters_.empty() || !l2_returns_.empty()) wake_address_requests();
+    }
+
+    // 同一准入队列、同一份填充额度。单片段请求只保存一次完成回调。
+    bool start_packed_fill() {
+        const auto span = fill_queue_.front().span;
+        const auto id = fill_queue_.front().id;
+        const auto ticket = fill_credits_.reserve(span.bytes,id);
+        if (!ticket) return false;
+        auto request = std::move(fill_queue_.front());
+        fill_queue_.pop_front();
+        // Local reads with no outstanding dirty writes already have a
+        // guaranteed completion on the grouped channel. Keep the ticket
+        // alive until notify, including when the request spans groups.
+        if (request.route==Route::hbm && dirty_writes_.empty() && !hbm_channels_.empty() &&
+            !hbm_.timing.max_in_flight && hbm_.timing.propagation) {
+            auto* slot=pending_local_.put({span,*ticket,std::move(request.ready)});
+            counters_.hbm_local_read+=span.bytes;
+            const auto& layout=*config_.hbm_channels;
+            if (bulk_drain_ && span.bytes<=layout.stripe_bytes-span.address%layout.stripe_bytes &&
+                (!layout.service_quantum_bytes || span.bytes<=layout.service_quantum_bytes)) {
+                // Single-stripe reads join the normal queue. A split span
+                // still needs the original last-grant completion callback.
+                auto& channel=hbm_channels_[layout.group_of(span.address/layout.stripe_bytes)];
+                offer_channel(channel,Direction::read,{hbm_arrival_order_++,nullptr,slot});
+            } else {
+                enqueue_hbm(Direction::read,Route::hbm,span.address,span.bytes,[this,slot] {
+                    notify_delivery([this,slot] { publish_local(slot); });
+                },{},{},true,FragmentRef{id,0});
+            }
+            return true;
+        }
+        auto finish = [this, span, ticket=*ticket, ready=std::move(request.ready)]
+                      (Time at, bool ok, std::optional<ReplicaLocation> location) mutable {
+            auto deliver=[this,span,ticket,ok,location,ready=std::move(ready)] {
+                fill_credits_.release(ticket);
+                ready(span,now_,ok,location);
+                if (!address_waiters_.empty() || !l2_returns_.empty()) wake_address_requests();
+            };
+            if (at==now_ && !hbm_channels_.empty() && !hbm_.timing.max_in_flight && hbm_.timing.propagation)
+                notify_delivery(std::move(deliver));
+            else schedule(at,EventPhase::notify,std::move(deliver));
+        };
+        if (request.route==Route::hbm) {
+            if (dirty_writes_.empty()) {
+                counters_.hbm_local_read+=span.bytes;
+                enqueue_hbm(Direction::read,Route::hbm,span.address,span.bytes,
+                    [this,finish=std::move(finish)]() mutable { finish(now_,true,{}); },
+                    {},{},true,FragmentRef{id,0});
+            } else {
+                read_hbm(span.address,span.bytes,[finish=std::move(finish)](Time at,bool ok) mutable {
+                    finish(at,ok,{});
+                },FragmentRef{id,0},ReadEndpoint::l2_fill);
+            }
+        } else {
+            admit_or_wait({request.route,span.address,span.bytes,std::move(finish),false,false,
+                           FragmentRef{id,0},ReadEndpoint::l2_fill});
+            pump();
+        }
+        return true;
+    }
+
     void pump_address_requests() {
         // Keep the blocked head in place so that smaller newcomers cannot
         // indefinitely prevent enough receive space from accumulating.
@@ -649,6 +1036,11 @@ private:
         while (remaining--) {
             const auto id = address_waiters_.front();
             address_waiters_.pop_front();
+            if (!fill_queue_.empty() && fill_queue_.front().id==id) {
+                if (start_packed_fill()) continue;
+                address_waiters_.push_front(id);
+                break;
+            }
             auto found = address_requests_.find(id);
             if (found == address_requests_.end()) continue;
             auto& pending = found->second;
@@ -784,7 +1176,12 @@ private:
     }
 
     bool advance_one(Time deadline) {
-        const auto outer = events_.empty() ? no_deadline : events_.top().order.time;
+        if (!accepted_.empty() || device_busy_) sync_device(deadline);
+        return dispatch_next(deadline);
+    }
+
+    void sync_device(Time deadline) {
+        const auto outer = tick_mask_ ? now_ : next_future_time();
         auto retry = device_busy_ && !retry_scheduled_ ? device_->retry_at() : std::optional<Time>{};
         if (retry && (*retry < now_ || *retry == no_deadline))
             throw std::logic_error("Device retry outside the host event interval");
@@ -801,12 +1198,61 @@ private:
                 pump();
             });
         }
-        if (events_.empty() || events_.top().order.time > deadline) return false;
-        last_event_ = events_.top().order;
-        auto action = std::move(events_.top().action);
-        events_.pop();
+    }
+
+    unsigned next_tick_lane() const {
+        const unsigned base=3*(last_event_->round%2);
+        const auto active=tick_mask_ & (7u<<base);
+        return __builtin_ctz(active ? active : tick_mask_);
+    }
+
+    // The GPU return stream competes with the ordinary calendar using the
+    // original sequence stamp. Its head also bounds every SDK advance.
+    Time next_future_time() const {
+        return events_.empty() ? gpu_head_.order.time :
+               std::min(events_.top().order.time,gpu_head_.order.time);
+    }
+
+    bool dispatch_next(Time deadline) {
+        const Event* head = events_.empty() ? nullptr : &events_.top();
+        if (!gpu_deliveries_.empty() && (!head || *head>gpu_head_)) head=&gpu_head_;
+        ReplayFifo<Event>* lane = nullptr;
+        unsigned index = 0;
+        if (tick_mask_) {
+            index = next_tick_lane();
+            auto& due = tick_queues_[index];
+            if (!head || *head > due.front()) {
+                lane = &due;
+                head = &due.front();
+            }
+        }
+        if (!head || head->order.time > deadline) return false;
+        last_event_ = head->order;
         now_ = last_event_->time;
         advance_limit_ = deadline;
+        if (head==&gpu_head_) {
+            publish_gpu_return();
+            // Return stamps are strictly increasing on this FIFO. Resume
+            // directly only before the next competing event. Each callback
+            // can introduce a new barrier, even at the current tick.
+            if (bulk_drain_) {
+                while (!tick_mask_ && !gpu_deliveries_.empty() && local_only() &&
+                       (events_.empty() || gpu_head_.order.time<events_.top().order.time)) {
+                    ++counters_.consecutive_returns;
+                    last_event_=gpu_head_.order;
+                    last_event_->phase=EventPhase::notify;
+                    now_=last_event_->time;
+                    advance_limit_=deadline;
+                    deliver_gpu(take_gpu_delivery());
+                }
+            }
+            return true;
+        }
+        auto action = std::move(head->action);
+        if (lane) {
+            lane->pop_front();
+            if (lane->empty()) tick_mask_ &= ~(1u << index);
+        } else events_.pop();
         action();
         return true;
     }
@@ -862,42 +1308,115 @@ private:
         }
         const auto stripe = config_.hbm_channels->stripe_bytes;
         const auto groups = hbm_channels_.size();
-        std::array<Address, 40> group_bytes{};
-        const auto offset = address % stripe;
-        auto group = (address / stripe) % groups;
-        const Address first = std::min(bytes, stripe - offset);
-        group_bytes[group] += first;
-        group = (group + 1) % groups;
-        const auto remaining = bytes - first;
-        const auto each = (remaining / (stripe * groups)) * stripe;
-        for (unsigned i = 0; i < groups; ++i) group_bytes[i] += each;
-        for (Address tail = remaining % (stripe * groups); tail; group = (group + 1) % groups) {
-            const auto part = std::min(tail, stripe);
-            group_bytes[group] += part;
-            tail -= part;
-        }
-        auto left = std::make_shared<unsigned>(std::count_if(group_bytes.begin(), group_bytes.end(),
-                                                            [](Address count) { return count != 0; }));
-        const auto arrived = [left, done = std::move(done)] { if (--*left == 0) done(); };
-        const auto order = hbm_arrival_order_++;
-        for (unsigned i = 0; i < groups; ++i) {
-            if (!group_bytes[i]) continue;
-            auto& channel = hbm_channels_[i];
-            const auto index = static_cast<unsigned>(direction);
-            auto& queue = channel.queues[index];
-            ChannelTransfer request{order, {route, address, group_bytes[i], arrived, background, replica, link}};
-            const auto limit = config_.hbm_channels->queue_entries_per_direction;
-            if (limit && queue.size() >= limit) {
-                channel.upstream[index].push_back(std::move(request));
-                ++counters_.fast_hbm_queue_stalls;
+        std::array<Address, 40> group_bytes;
+        const auto& layout = *config_.hbm_channels;
+        const Address first = std::min(bytes, stripe - address % stripe);
+        const auto first_group = layout.group_of(address / stripe);
+        if (first!=bytes) group_bytes.fill(0);
+        group_bytes[first_group] = first;
+        // A complete aligned row always visits every group once, even when
+        // the row permutation changes. Split the two partial rows explicitly.
+        Address left_bytes = bytes - first;
+        auto index = address / stripe + 1;
+        while (left_bytes) {
+            if (left_bytes >= stripe * groups && index % groups == 0) {
+                const auto rows = left_bytes / (stripe * groups);
+                for (unsigned i=0; i<groups; ++i) group_bytes[i] += rows * stripe;
+                index += rows * groups;
+                left_bytes -= rows * stripe * groups;
             } else {
-                queue.push_back(std::move(request));
-                auto& peak = direction == Direction::read ? counters_.peak_fast_hbm_read_queue
-                                                           : counters_.peak_fast_hbm_write_queue;
-                peak = std::max(peak, unsigned(queue.size()));
+                const auto part = std::min(left_bytes, stripe);
+                group_bytes[layout.group_of(index++)] += part;
+                left_bytes -= part;
             }
-            wake_port(channel.port);
         }
+        if (first!=bytes) {
+            auto left = std::make_shared<unsigned>(std::count_if(group_bytes.begin(), group_bytes.end(),
+                                                                [](Address count) { return count != 0; }));
+            done = [left, complete = std::move(done)] { if (--*left == 0) complete(); };
+        }
+        const auto order = hbm_arrival_order_++;
+        const auto begin = first==bytes ? first_group : 0u;
+        const auto end = first==bytes ? first_group+1 : groups;
+        for (unsigned i=begin; i<end; ++i) {
+            if (!group_bytes[i]) continue;
+            auto* slot=pending_channel_.put({route,address,group_bytes[i],
+                first==bytes ? std::move(done) : done,background,replica,link});
+            offer_channel(hbm_channels_[i],direction,{order,slot});
+        }
+    }
+
+    void offer_channel(HbmChannel& channel,Direction direction,ChannelTransfer request) {
+        const auto index=static_cast<unsigned>(direction);
+        auto& queue=channel.queues[index];
+        const auto limit=config_.hbm_channels->queue_entries_per_direction;
+        if (limit && queue.size()>=limit) {
+            channel.upstream[index].push_back(std::move(request));
+            ++counters_.fast_hbm_queue_stalls;
+        } else {
+            queue.push_back(std::move(request));
+            auto& peak=direction==Direction::read ? counters_.peak_fast_hbm_read_queue
+                                                  : counters_.peak_fast_hbm_write_queue;
+            peak=std::max(peak,unsigned(queue.size()));
+        }
+        if (!config_.batch_service || !channel.port.busy || channel.last_wire_end<=now_)
+            wake_port(channel.port);
+    }
+
+    void release_wires(HbmChannel* first) {
+        HbmChannel *head=nullptr, *tail=nullptr;
+        while (first) {
+            auto* channel=first;
+            first=std::exchange(channel->next_wire,nullptr);
+            auto& port=channel->port;
+            port.busy=false;
+            // A wake queued by an earlier event at this tick keeps its turn.
+            if (port.wake_scheduled) continue;
+            port.wake_scheduled=true;
+            if (tail) tail->next_wire=channel;
+            else head=channel;
+            tail=channel;
+        }
+        if (!head) return;
+        auto wake=[this,head] {
+            auto* next=head;
+            while (next) {
+                auto* channel=next;
+                next=std::exchange(channel->next_wire,nullptr);
+                channel->port.wake_scheduled=false;
+                start_channel(*channel);
+            }
+        };
+        if (enter_idle_arbitration()) wake();
+        else schedule(now_,EventPhase::arbitrate,wake);
+    }
+
+    void schedule_local(HbmChannel& channel,LocalSlot* slot) {
+        const auto end=channel.last_wire_end;
+        const auto arrival=add_time(end,channel.port.timing.propagation);
+        ++counters_.port_events;
+        // Identical wire ends imply identical arrival times: all groups
+        // share one propagation delay. Never cross a competing insertion.
+        if (bulk_drain_ && end>now_ && end==local_tail_.at && future_stamp_==local_tail_.stamp) {
+            local_tail_.wire->next_wire=&channel;
+            local_tail_.data->next=slot;
+            local_tail_.wire=&channel;
+            local_tail_.data=slot;
+            ++counters_.batched_hbm_grants;
+            return;
+        }
+        schedule(end,EventPhase::publish,[this,&channel] { release_wires(&channel); });
+        schedule(arrival,EventPhase::publish,[this,slot] {
+            notify_delivery([this,slot] {
+                for (auto* row=slot;row;) {
+                    // The receiver may synchronously allocate another slot.
+                    auto* next=row->next;
+                    publish_local(row);
+                    row=next;
+                }
+            });
+        });
+        local_tail_={end,future_stamp_,&channel,slot};
     }
 
     void start_channel(HbmChannel& channel) {
@@ -905,15 +1424,17 @@ private:
         const auto limit = port.timing.max_in_flight;
         if (port.busy || channel.turn_wakeup || (limit && port.in_flight == limit)) return;
         const auto demand = [](const ChannelTransfer& x) {
-            return !x.transfer.background || !x.transfer.background();
+            return x.demand();
         };
         std::optional<unsigned> selected;
         std::deque<ChannelTransfer>::iterator next;
+        std::array<std::deque<ChannelTransfer>::iterator,2> candidates{};
         for (unsigned i = 0; i < channel.queues.size(); ++i) {
             auto& queue = channel.queues[i];
             if (queue.empty()) continue;
             auto request = std::find_if(queue.begin(), queue.end(), demand);
             if (request == queue.end()) request = queue.begin();
+            candidates[i]=request;
             if (!selected || std::make_pair(!demand(*request), request->order) <
                              std::make_pair(!demand(*next), next->order)) {
                 selected = i;
@@ -921,6 +1442,16 @@ private:
             }
         }
         if (!selected) return;
+        const auto run=config_.hbm_channels->direction_run_grants;
+        // Demand still beats background. Count only grants made while a
+        // peer is waiting. A pending turn is not a grant, nor a reservation.
+        const bool contested=run && !channel.queues[0].empty() && !channel.queues[1].empty()
+                && demand(*candidates[0])==demand(*candidates[1]);
+        if (contested && channel.last_direction) {
+            auto prev=static_cast<unsigned>(*channel.last_direction);
+            selected=channel.contested_grants<run ? prev : 1-prev;
+            next=candidates[*selected];
+        }
         const auto direction = static_cast<Direction>(*selected);
         if (channel.last_direction && direction != *channel.last_direction) {
             const auto turn = direction == Direction::write ? config_.hbm_channels->read_to_write
@@ -937,19 +1468,21 @@ private:
         auto& queue = channel.queues[*selected];
         auto& upstream = channel.upstream[*selected];
         auto selected_request = std::move(*next);
-        queue.erase(next);
-        auto request = std::move(selected_request.transfer);
+        if (next==queue.begin()) queue.pop_front();
+        else queue.erase(next);
         const auto quantum = config_.hbm_channels->service_quantum_bytes;
-        if (quantum && request.bytes > quantum) {
-            auto grant = request;
-            grant.bytes = quantum;
-            // The grouped transfer publishes once, after all grants have arrived.
-            grant.done = {};
-            request.bytes -= quantum;
-            ChannelTransfer remainder{hbm_arrival_order_++, std::move(request)};
-            if (upstream.empty()) queue.push_back(std::move(remainder));
-            else upstream.push_back(std::move(remainder));
-            request = std::move(grant);
+        auto* full=selected_request.full;
+        auto* local=selected_request.local;
+        const auto bytes=local ? local->data.span.bytes : full->data.bytes;
+        const bool split=quantum && bytes>quantum;
+        if (split) {
+            // A split request keeps its payload until its final grant.
+            // Requeue the remainder in the original arbitration order.
+            if (local) throw std::logic_error("Local HBM row requires multiple grants");
+            full->data.bytes-=quantum;
+            ChannelTransfer remainder{hbm_arrival_order_++,full};
+            if (upstream.empty()) queue.push_back(remainder);
+            else upstream.push_back(remainder);
         }
         const auto depth = config_.hbm_channels->queue_entries_per_direction;
         if (!upstream.empty() && queue.size() < depth) {
@@ -959,13 +1492,55 @@ private:
         ++counters_.fast_hbm_service_grants;
         if (channel.last_direction && direction != *channel.last_direction)
             ++counters_.fast_hbm_direction_switches;
+        if (!contested) channel.contested_grants=0;
+        else if (channel.last_direction==direction) ++channel.contested_grants;
+        else channel.contested_grants=1;
         channel.last_direction = direction;
-        channel.last_wire_end = add_time(now_, transfer_time(request.bytes, port.timing.bytes_per_ns));
+        // All grants on a group share its immutable wire rate.
+        const auto width=split ? quantum : bytes;
+        if (width!=channel.width) {
+            channel.duration=transfer_time(width,port.timing.bytes_per_ns);
+            channel.width=width;
+        }
+        channel.last_wire_end=add_time(now_,channel.duration);
+        if (local) {
+            port.busy=true;
+            ++counters_.port_transfers;
+            ++counters_.port_events;
+            return schedule_local(channel,local);
+        }
+        auto request=split ? full->data : pending_channel_.take(full);
+        if (split) {
+            request.bytes=width;
+            request.done={};
+        }
+        // Arbitration already selected one grant. Avoid a second queue,
+        // selection and transfer calculation on an unobserved pipelined bus.
+        if (config_.batch_service && !observer_ && !limit && port.timing.propagation) {
+            port.busy=true;
+            ++counters_.port_transfers;
+            ++counters_.port_events;
+            schedule(channel.last_wire_end,EventPhase::publish,[this,&port] {
+                port.busy=false;
+                if (!port.wake_scheduled && isolated_publish()) {
+                    last_event_->phase=EventPhase::arbitrate;
+                    port.wake();
+                } else wake_port(port);
+            });
+            if (request.done) {
+                ++counters_.port_events;
+                schedule(add_time(channel.last_wire_end,port.timing.propagation),
+                         EventPhase::publish,std::move(request.done));
+            }
+            return;
+        }
         port.queue.push_back(std::move(request));
         start(port);
     }
 
     void wake_port(Port& port) {
+        // Even a busy port may complete later in this same tick. Preserve
+        // the order of wakeups relative to other ports at arbitration.
         if (port.wake_scheduled) return;
         port.wake_scheduled = true;
         schedule(now_, EventPhase::arbitrate, [this, &port] {
@@ -1018,10 +1593,97 @@ private:
         }
     }
 
+    bool isolated_publish() const {
+        return local_only() && !tick_mask_ && next_future_time()>now_ &&
+               last_event_ && last_event_->phase==EventPhase::publish;
+    }
+
+    bool project_returns() const {
+        return config_.batch_service && !observer_ && !topology_ && gpu_.timing.bytes_per_ns>0;
+    }
+
+    // If this is the last publication of the tick and no competing event
+    // exists, the next notification is already known. Keep its phase; a
+    // dependent publish must still go into the following round.
+    template<class F>
+    void notify_delivery(F done) {
+        if (isolated_publish()) {
+            last_event_->phase=EventPhase::notify;
+            done();
+        } else schedule(now_,EventPhase::notify,std::move(done));
+    }
+
+    // At a fixed-rate FIFO, an admitted transfer has an immutable service
+    // window. Arrival i-C frees the credit for i. The receiver still holds
+    // its own reservation until the individually scheduled notification.
+    void reserve_gpu_return(Address bytes, Done done, CreditPool::Ticket receiver={}) {
+        const auto limit = gpu_.timing.max_in_flight;
+        auto start = std::max(now_,gpu_free_);
+        // The i-limit delivery constrains the next start only if it is
+        // still in this FIFO. After publication its time is already <= now.
+        const auto pending=gpu_deliveries_.size();
+        if (limit && pending>=limit)
+            start=std::max(start,gpu_deliveries_[pending-limit].arrival);
+        const bool same=pending && gpu_width_==bytes;
+        if (!same) {
+            gpu_width_=bytes;
+            gpu_interval_=transfer_time(bytes,gpu_.timing.bytes_per_ns);
+        }
+        if (same && start==gpu_free_) ++gpu_run_members_;
+        else {
+            ++counters_.return_runs;
+            gpu_run_members_=1;
+        }
+        counters_.max_return_run=std::max(counters_.max_return_run,gpu_run_members_);
+        gpu_free_=add_time(start,gpu_interval_);
+        const auto arrival=add_time(gpu_free_,gpu_.timing.propagation);
+        if (arrival<=now_ || sequence_==std::numeric_limits<std::uint64_t>::max())
+            throw std::overflow_error("Invalid projected GPU return");
+        if (!pending) {
+            gpu_head_.order.time=arrival;
+            gpu_head_.sequence=sequence_;
+        }
+        ++counters_.reserved_returns;
+        ++counters_.port_transfers;
+        ++counters_.port_events;
+        gpu_deliveries_.push_back({std::move(done),receiver,sequence_++,arrival});
+        future_stamp_=sequence_;
+    }
+
+    GpuDelivery take_gpu_delivery() {
+        auto delivery=std::move(gpu_deliveries_.front());
+        gpu_deliveries_.pop_front();
+        if (!gpu_deliveries_.empty()) {
+            const auto& next=gpu_deliveries_.front();
+            gpu_head_.order.time=next.arrival;
+            gpu_head_.sequence=next.sequence;
+        } else gpu_head_.order.time=no_deadline;
+        return delivery;
+    }
+
+    void deliver_gpu(const GpuDelivery& d) {
+        if (d.receiver.id) receive_credits_.release(d.receiver);
+        if (d.done) d.done(now_,true);
+        if (d.receiver.id && (!l2_returns_.empty() || !address_waiters_.empty()))
+            wake_address_requests();
+    }
+
+    void publish_gpu_return() {
+        auto delivery=take_gpu_delivery();
+        if (isolated_publish()) {
+            last_event_->phase=EventPhase::notify;
+            deliver_gpu(delivery);
+        } else schedule(now_,EventPhase::notify,[this,d=std::move(delivery)] { deliver_gpu(d); });
+    }
+
     void return_to_gpu(Route route, Address address, Address bytes, Done done,
                        std::optional<ReplicaLocation> replica = {}, std::optional<FragmentRef> link = {},
                        bool l2_return = false) {
         counters_.gpu_return += bytes;
+        if (project_returns()) {
+            reserve_gpu_return(bytes,std::move(done));
+            return;
+        }
         auto ready = [this, route, address, bytes, done = std::move(done), replica, link] {
             trace("gpu_data_ready", route, address, bytes, 0, replica, link);
             schedule(now_, EventPhase::notify, [this, done] { done(now_, true); });
@@ -1337,6 +1999,7 @@ private:
     void account_read_accept(Address page, Route route, CreditPool::Ticket ticket) {
         accepted_.emplace(ticket.owner, AcceptedRequest{page, false, ticket});
         ++counters_.hbf_submitted;
+        account_sdk_concurrency();
         counters_.peak_device_reads = std::max(counters_.peak_device_reads,
                                                static_cast<std::uint32_t>(accepted_.size() - accepted_writes_));
         trace_sdk_credit("sdk_accept", route, page, ticket);
@@ -1362,21 +2025,39 @@ private:
             write.tx_slot = tx_slots_.acquire(config_.tx_capacity / page_bytes);
             tx_used_ += page_bytes;
             counters_.peak_tx_bytes = std::max(counters_.peak_tx_bytes, tx_used_);
-            counters_.writeback_hbm_read += page_bytes;
-            trace("writeback_hbm_read", Route::hbm, write.source, page_bytes);
-            enqueue_hbm(Direction::read, Route::hbm, write.source, page_bytes, [this, target, slot = write.tx_slot] {
-                counters_.tx_write += page_bytes;
-                trace("tx_write", Route::hbm, slot, page_bytes);
-                enqueue_tx(Direction::write, slot, [this, target, slot] {
-                    counters_.tx_read += page_bytes;
-                    trace("tx_read", Route::hbm, slot, page_bytes);
-                    enqueue_tx(Direction::read, slot, [this, target] {
-                        ready_tx_.push_back(target);
-                        pump();
-                    });
+            read_writeback_source(target);
+        }
+    }
+
+    void read_writeback_source(Address target) {
+        auto& write=writebacks_.at(target);
+        // A DMA read, like an ordinary fill, must wait for older dirty sectors.
+        auto prior=dirty_writes_.lower_bound(write.source);
+        if (prior!=dirty_writes_.end() && prior->first<write.source+page_bytes) {
+            ++counters_.writeback_source_waits;
+            prior->second.waiters.push_back([this,target] { read_writeback_source(target); });
+            return;
+        }
+        counters_.writeback_hbm_read += page_bytes;
+        trace("writeback_hbm_read", Route::hbm, write.source, page_bytes);
+        enqueue_hbm(Direction::read, Route::hbm, write.source, page_bytes, [this, target, slot = write.tx_slot] {
+            counters_.tx_write += page_bytes;
+            trace("tx_write", Route::hbm, slot, page_bytes);
+            enqueue_tx(Direction::write, slot, [this, target, slot] {
+                counters_.tx_read += page_bytes;
+                trace("tx_read", Route::hbm, slot, page_bytes);
+                enqueue_tx(Direction::read, slot, [this, target] {
+                    ready_tx_.push_back(target);
+                    pump();
                 });
             });
-        }
+        });
+    }
+
+    void account_sdk_concurrency() {
+        counters_.peak_sdk_transactions=std::max(counters_.peak_sdk_transactions,
+                                                static_cast<std::uint32_t>(accepted_.size()));
+        if (accepted_writes_ && accepted_.size()>accepted_writes_) ++counters_.sdk_mixed_admissions;
     }
 
     void submit_writes() {
@@ -1395,6 +2076,7 @@ private:
             accepted_.emplace(id, AcceptedRequest{target, true, ticket});
             ++accepted_writes_;
             ++counters_.hbf_write_submitted;
+            account_sdk_concurrency();
             trace_sdk_credit("sdk_write_accept", Route::hbm, target, ticket);
         }
     }
@@ -1572,13 +2254,31 @@ private:
     CreditPool receive_credits_;
     CreditPool fill_credits_;
     CreditPool device_credits_;
-    std::deque<L2Return> l2_returns_;
+    bool bulk_drain_=false;
+    // Non-owning tails are usable only for a strictly future publication
+    // with an unchanged sequence stamp.
+    struct {
+        Time at=0;
+        std::uint64_t stamp=0;
+        PendingPool<L2Return>::Slot* last=nullptr;
+    } return_tail_;
+    struct {
+        Time at=0;
+        std::uint64_t stamp=0;
+        HbmChannel* wire=nullptr;
+        LocalSlot* data=nullptr;
+    } local_tail_;
+    PendingPool<L2Return> pending_returns_;
+    PendingPool<LocalDelivery> pending_local_;
+    PendingPool<Transfer> pending_channel_;
+    ReplayFifo<L2Return> l2_returns_;
+    ReplayFifo<PackedFill> fill_queue_;
     std::map<std::uint64_t, PendingAddress> address_requests_;
     std::deque<std::uint64_t> address_waiters_;
     bool address_pump_pending_ = false;
     Time now_ = 0;
     Time advance_limit_ = no_deadline;
-    std::uint64_t sequence_ = 0;
+    std::uint64_t sequence_ = 0, future_stamp_ = 0;
     std::uint64_t use_sequence_ = 0;
     std::uint64_t next_request_id_ = 1;
     std::uint64_t next_replica_generation_ = 1;
@@ -1596,6 +2296,10 @@ private:
         std::vector<std::function<void()>> waiters;
     };
     std::map<Address, DirtyWrite> dirty_writes_;
+    Time gpu_free_=0, gpu_interval_=0;
+    Address gpu_width_=0, gpu_run_members_=0;
+    Event gpu_head_{{no_deadline,0,EventPhase::publish},0,{}};
+    ReplayFifo<GpuDelivery> gpu_deliveries_;
     Port hbm_, sram_, sram_write_, gpu_, rx_, hbf_return_;
     std::uint64_t offer_trace_id_ = 0;
     std::uint64_t hbm_arrival_order_ = 0;
@@ -1611,7 +2315,9 @@ private:
     std::map<Address, Writeback> writebacks_;
     std::deque<Address> waiting_tx_, ready_tx_;
     PendingPages staged_pending_, direct_pending_;
-    std::priority_queue<Event, std::vector<Event>, std::greater<Event>> events_;
+    std::array<ReplayFifo<Event>,6> tick_queues_;
+    unsigned tick_mask_ = 0;
+    FutureEvents events_;
 };
 
 Memory::Memory(Config config, ReadDevice* device, Observer observer)
@@ -1626,6 +2332,12 @@ std::uint64_t Memory::submit(AddressRequest request, AddressDelivery deliver, Ad
     return impl_->submit(request, std::move(deliver), std::move(done));
 }
 bool Memory::cancel(std::uint64_t request) { return impl_->cancel(request); }
+bool Memory::queue_fill(Route route, ReadSpan span, ReadFragment& ready) {
+    return impl_->queue_fill(route,span,ready);
+}
+void Memory::schedule_l2_return(Time at, Route route, Address address, Address bytes, Done done) {
+    impl_->schedule_l2_return(at,route,address,bytes,std::move(done));
+}
 void Memory::return_from_l2(Route route, Address address, Address bytes, Done done) {
     impl_->return_from_l2(route, address, bytes, std::move(done));
 }
@@ -1660,7 +2372,14 @@ void Memory::schedule(Time at, std::function<void()> action) { impl_->schedule(a
 void Memory::schedule(Time at, EventPhase phase, std::function<void()> action) {
     impl_->schedule(at, phase, std::move(action));
 }
+bool Memory::schedule_or_join(std::uint64_t& previous,std::function<void()> arbitrate) {
+    return impl_->schedule_or_join(previous,std::move(arbitrate));
+}
+bool Memory::enter_idle_arbitration() { return impl_->enter_idle_arbitration(); }
+bool Memory::quiet_through(Time through) const { return impl_->quiet_through(through); }
 void Memory::run(Time deadline) { impl_->run(deadline); }
+void Memory::drain_gpu(const std::function<bool()>& retired) { impl_->run(no_deadline,retired); }
+void Memory::release_source_page(Address page) { impl_->release_source_page(page); }
 void Memory::run_until(const std::function<bool()>& completed) { impl_->run_until(completed); }
 Time Memory::now() const { return impl_->now(); }
 const Counters& Memory::counters() const { return impl_->counters(); }

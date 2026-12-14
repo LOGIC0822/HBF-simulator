@@ -1,0 +1,4 @@
+[
+  {"id":"long", "arrival_ms":0, "tokens":1024, "decode_steps":1},
+  {"id":"short", "arrival_ms":0.25, "tokens":512, "decode_steps":2}
+]

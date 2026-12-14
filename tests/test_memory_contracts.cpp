@@ -182,7 +182,196 @@ void timeline() {
     expect_error<std::logic_error>([&] { second.release(ticket); }, "Foreign credit accepted");
     first.release(ticket);
     expect_error<std::logic_error>([&] { first.release(ticket); }, "Double release accepted");
+    const auto replacement = *first.reserve(2, 1);
+    expect_error<std::logic_error>([&] { first.release(ticket); }, "Stale ticket released a new reservation");
+    first.release(replacement);
+    const auto a = *first.reserve(1, 5);
+    const auto b = *first.reserve(1, 5);
+    auto invalid = a;
+    invalid.slot = b.slot;
+    expect_error<std::logic_error>([&] { first.release(invalid); }, "Wrong ticket slot accepted");
+    first.release(b);
+    first.release(a);
     check(first.used() == 0 && second.used() == 0, "Credit leaked");
+}
+
+// Compare reservations with ordinary port arbitration. A return can wake a
+// second producer at the same tick, while the next transfer is still in flight.
+void fifo_returns() {
+    const auto replay = [](bool batch) {
+        auto c = configuration(512);
+        c.batch_service = batch;
+        c.gpu_return = {32, 7 * fs_per_ns, 2};
+        Memory m(c, nullptr);
+        std::vector<std::pair<unsigned, Time>> seen;
+        const auto receiver = [&](unsigned i) {
+            return [&, i](Time at, bool ok) {
+                check(ok && at == m.now(), "Invalid return callback");
+                seen.emplace_back(i, at);
+                m.schedule(at, EventPhase::publish, [&, i] { seen.emplace_back(10+i, m.now()); });
+            };
+        };
+        for (unsigned i = 0; i < 5; ++i)
+            m.return_from_l2(Route::hbm, i*128, 32*(i%3+1), receiver(i));
+        m.schedule(8 * fs_per_ns, EventPhase::publish, [&] {
+            seen.emplace_back(20, m.now());
+            m.return_from_l2(Route::hbm, 1024, 64, receiver(5));
+        });
+        m.run_until([&] { return seen.size() >= 2; });
+        m.run();
+        check(seen.size() == 13 && m.counters().gpu_return == 352, "Lost a GPU return");
+        return seen;
+    };
+    check(replay(true) == replay(false), "GPU return order or delivery time changed");
+}
+
+// A single publish can enter the fixed FIFO immediately. Simultaneous
+// publishers, a short receive window and nested callbacks must still match
+// the original arbitration, including the final partial delivery.
+void slice_bursts() {
+    const auto replay=[](bool batch,Address receive) {
+        auto c=configuration(receive);
+        c.batch_service=batch;
+        c.gpu_return={32,7*fs_per_ns,2};
+        Memory m(c,nullptr);
+        std::vector<std::pair<unsigned,Time>> log;
+        Address total=0;
+        for (unsigned i=0;i<80;++i) {
+            const auto start=(i<4 ? i*20 : 80+i/5)*fs_per_ns;
+            const Address bytes=32*(1+i%5);
+            total+=bytes;
+            auto done=[&,i](Time at,bool ok) {
+                check(ok && m.now()==at,"Slice return moved across a clock boundary");
+                log.emplace_back(i,at);
+                m.schedule(at,EventPhase::publish,[&,i] { log.emplace_back(i+100,m.now()); });
+            };
+            if (batch) m.schedule_l2_return(start,Route::hbm,i*128,bytes,done);
+            else m.schedule(start,EventPhase::publish,[&,i,bytes,done] {
+                m.return_from_l2(Route::hbm,i*128,bytes,done);
+            });
+        }
+        m.run(50*fs_per_ns);
+        // At 32 B the third response requires three serialized receiver
+        // reservations and finishes at 64 ns. At 128 B or more it ends at 50 ns.
+        check(log.size()==(receive==32 ? 4u : 6u),"Early or delayed slice publication");
+        m.run_until([&] { return log.size()==13; });
+        m.run();
+        check(log.size()==160 && m.counters().gpu_return==total,"GPU credit or callback leaked");
+        return log;
+    };
+    for (const Address bytes : {32u,128u,4096u})
+        check(replay(true,bytes)==replay(false,bytes),"Slice burst changed completion order or time");
+}
+
+// Compare full drain with partial execution on the same memory model.
+// The first eight reads occupy two grants in each of four channels. One
+// receiver credit serializes deliveries. A publication separating rows
+// 1 and 2 must retain its place even though their deadlines are equal.
+void memory_groups() {
+    using Record=std::pair<unsigned,Time>;
+    const auto replay=[](bool drain) {
+        auto c=configuration(32);
+        c.batch_service=true;
+        c.hbm={128,7*fs_per_ns};
+        c.hbm_channels=HbmChannelConfig{4,256,0,0,256,1};
+        c.gpu_return={32,3*fs_per_ns,1};
+        c.address_l2_fill_bytes=256;
+        Memory m(c,nullptr);
+        std::vector<Record> seen;
+        auto receiver=[&](unsigned i) {
+            return [&,i](Time at,bool ok) {
+                check(ok && m.now()==at,"GPU delivery clock error");
+                seen.emplace_back(i,at);
+            };
+        };
+        m.schedule(0,[&] {
+            for (unsigned i=0;i<32;++i) {
+                Memory::ReadFragment ready=[&,i](ReadSpan span,Time at,bool ok,auto) {
+                    check(ok && m.now()==at && span.address==i*256 && span.bytes==32,
+                          "Lost or misdirected HBM fragment");
+                    seen.emplace_back(i,at);
+                    const auto end=at+2*fs_per_ns;
+                    m.schedule_l2_return(end,Route::hbm,span.address,32,receiver(100+i));
+                    if (i==1) m.schedule(end,EventPhase::publish,[&] {
+                        m.return_from_l2(Route::hbm,0,32,receiver(500));
+                    });
+                };
+                check(m.queue_fill(Route::hbm,{i*256,32},ready),"Packed fill not admitted");
+            }
+        });
+        if (!drain) {
+            m.run(8*fs_per_ns-1);
+            check(seen.empty(),"Data visible before HBM propagation");
+            m.run_until([&] { return !seen.empty(); });
+            check(seen.size()==1,"A partial run crossed a consumer boundary");
+            m.run_until([&] { return seen.size()>=65; });
+        }
+        m.run();
+        const auto& cts=m.counters();
+        check(cts.hbm_local_read==32*32 && cts.gpu_return==33*32 && cts.fast_hbm_service_grants==32,
+              "Wrong physical traffic in batched replay");
+        check(seen.size()==65 && seen[0]==Record{0,8*fs_per_ns},"Lost delivery or wrong start");
+        std::vector<unsigned> gpu;
+        for (const auto& s:seen) if (s.first>=100) gpu.push_back(s.first);
+        check(gpu.size()==33 && gpu[0]==100 && gpu[1]==101 && gpu[2]==500 && gpu[3]==102,
+              "Merged across a publication barrier");
+        check(bool(cts.batched_hbm_grants)==drain && bool(cts.batched_slice_rows)==drain,
+              "Unexpected aggregation scope");
+        return seen;
+    };
+    check(replay(true)==replay(false),"Full drain changed HBM callback order or timing");
+
+    auto c=configuration();
+    c.batch_service=true;
+    Memory m(c,nullptr);
+    std::vector<unsigned> order;
+    std::uint64_t token=0;
+    std::vector<unsigned> members;
+    const auto append=[&](unsigned i) {
+        const bool first=m.schedule_or_join(token,[&,i] {
+            order.push_back(i);
+            if (i==1) for (auto member:members) order.push_back(member);
+        });
+        if (!first) members.push_back(i);
+    };
+    m.schedule(0,[&] {
+        append(1);
+        append(2);
+        m.schedule(0,EventPhase::arbitrate,[&] { order.push_back(3); });
+        append(4);
+    });
+    m.run();
+    check(order==std::vector<unsigned>({1,2,3,4}) && m.counters().batched_descriptor_wakes==1,
+          "Joined across an existing arbitration");
+}
+
+
+void tick_order() {
+    const auto replay=[](bool batch) {
+        auto c=configuration();
+        c.batch_service=batch;
+        Memory m(c,nullptr);
+        std::vector<std::pair<unsigned,Time>> log;
+        std::function<void(unsigned,unsigned)> op;
+        op=[&](unsigned id,unsigned depth) {
+            log.emplace_back(id,m.now());
+            if (!depth) return;
+            for (unsigned j=0;j<3;++j) {
+                const auto next=3*id+j;
+                const Time t=m.now()+(next%7==0);
+                m.schedule(t,EventPhase(next%3),[&,next,depth] { op(next,depth-1); });
+            }
+        };
+        for (unsigned i=0;i<21;++i)
+            m.schedule(i/7,EventPhase(i%3),[&,i] { op(i+1,4); });
+        m.run(1);
+        check(!log.empty() && log.back().second==1,"Batch crossed its deadline");
+        m.run_until([&] { return log.back().second==2; });
+        m.run();
+        check(log.size()==21*121,"Lost a nested event");
+        return log;
+    };
+    check(replay(true)==replay(false),"Same-tick order changed");
 }
 
 void fragmented(const Memory::Observer& observer) {
@@ -309,6 +498,60 @@ void failure(const Memory::Observer& observer) {
     check(terminals == 2 && m.counters().hbf_submitted == 3, "Credit leaked after failure");
 }
 
+// SDK 拒绝、失败 ACK 和忙重试都不能泄漏 TX 或设备信用。
+void write_lifecycle(const Memory::Observer& observe) {
+    auto config=configuration();
+    config.device_credits=1;
+    config.tx_capacity=page_bytes;
+    config.sram_capacity+=page_bytes;
+    ControlledDevice device;
+    bool visible=false;
+    Memory m(config,&device,[&](const TraceEvent& e) {
+        observe(e);
+        if (std::string_view(e.event)=="writeback_hbm_read")
+            check(visible, "TX read the KV source before L2 writeback completed");
+    });
+    m.write_l2_sector(0,[&](Time,bool ok){visible=ok;});
+    int failed=0,acked=0;
+    auto done=[&](Time,bool ok){if (ok) ++acked; else ++failed;};
+    device.reject=true;
+    m.writeback_page(0,0,done);
+    m.run();
+    check(failed==1 && !acked && !m.counters().hbf_write_bytes, "rejected write became visible");
+    device.reject=false;
+    device.fail=true;
+    m.writeback_page(0,0,done);
+    m.run();
+    check(failed==2 && !acked && m.counters().sdk_failures==2, "missing failed ACK");
+    device.fail=false;
+    device.unlock=m.now()+500*fs_per_ns;
+    m.writeback_page(0,0,done);
+    m.writeback_page(page_bytes,page_bytes,done);
+    m.run();
+    const auto& c=m.counters();
+    check(acked==2 && failed==2 && c.sdk_busy && c.peak_sdk_transactions==1 &&
+          c.peak_tx_bytes==page_bytes && c.hbf_write_bytes==2*page_bytes &&
+          c.hbf_write_submitted==3 && c.writeback_source_waits, "TX credits did not recover");
+    m.register_source(0,2*page_bytes);
+    int reads=0;
+    auto read=[&](Time,bool ok){check(ok,"KV reload failed"); ++reads;};
+    m.read(Route::direct,0,32,read);
+    m.read(Route::staged,page_bytes,32,read);
+    m.run();
+    m.release_source_page(0);
+    check(!m.ready_replica(Route::direct,0) && m.ready_replica(Route::staged,page_bytes),
+          "release invalidated the wrong source");
+    expect_error<std::invalid_argument>([&]{m.read(Route::direct,0,32,read);},"read retired source");
+    m.writeback_page(0,0,done);
+    m.run();
+    m.register_source(0,page_bytes);
+    m.read(Route::direct,0,32,read);
+    m.run();
+    check(acked==3 && reads==3 && c.hbf_read_bytes==3*page_bytes, "reused stale KV replica");
+    m.release_source_page(0);
+    m.release_source_page(page_bytes);
+}
+
 void busy_and_same_time(const Memory::Observer& observer) {
     ControlledDevice device;
     device.unlock = 3;
@@ -407,10 +650,15 @@ int sc_main(int argc, char** argv) {
     };
     const std::string_view mode(argv[1]);
     if (mode == "time") timeline();
+    else if (mode == "fifo-returns") fifo_returns();
+    else if (mode == "slice-bursts") slice_bursts();
+    else if (mode == "tick-order") tick_order();
+    else if (mode == "memory-groups") memory_groups();
     else if (mode == "fragments") fragmented(observe);
     else if (mode == "mask") partial_mask(observe);
     else if (mode == "cancel") shared_cancel(observe);
     else if (mode == "failure") failure(observe);
+    else if (mode == "write-lifecycle") write_lifecycle(observe);
     else if (mode == "busy") busy_and_same_time(observe);
     else if (mode == "sdk") real_device(observe);
     else if (mode == "sram-shared" || mode == "sram-1r1w") sram_ports(observe, mode == "sram-1r1w");

@@ -56,6 +56,19 @@ struct HbmChannelConfig {
     Time write_to_read;
     Address service_quantum_bytes = 0;  // Zero serves each grouped span in one grant.
     unsigned queue_entries_per_direction = 0;  // Zero preserves the legacy unlimited queue.
+    // Permute stripes within aligned rows. This is an effective mapping,
+    // not a claim about the physical address decoder on a particular GPU.
+    bool xor_stripes = false;
+    // Zero keeps age arbitration. Otherwise share the wire in bounded runs
+    // while both directions have equally urgent requests.
+    unsigned direction_run_grants = 0;
+    unsigned group_of(Address stripe) const {
+        if (groups<=1) return 0;
+        if (!xor_stripes) return stripe % groups;
+        for (unsigned shift = __builtin_ctz(groups); shift && shift < 64; shift *= 2)
+            stripe ^= stripe >> shift;
+        return stripe & (groups - 1);
+    }
 };
 
 struct HbmAddressWindow {
@@ -110,6 +123,9 @@ struct Config {
     bool lhb_in_hbm = false;
     // With no separate write port, sram supplies both directions.
     std::optional<PortTiming> sram_write{};
+    // Fixed-rate, demand-only replay. Coalesce bookkeeping, never data transfers.
+    bool batch_service = false;
+    bool speed_idle_sdk = false; // v5 only, recheck SDK work at every callback.
 };
 
 struct Counters {
@@ -162,10 +178,16 @@ struct Counters {
     Time hbm_gpu_read_wire_fs = 0, hbm_gpu_read_overlaps_staged_fs = 0;
     std::uint64_t hbf_write_submitted = 0;
     std::uint64_t hbf_write_bytes = 0;
+    std::uint64_t sdk_mixed_admissions = 0, writeback_source_waits = 0;
+    std::uint32_t peak_sdk_transactions = 0;
     std::uint64_t writeback_hbm_read = 0;
     std::uint64_t tx_write = 0;
     std::uint64_t tx_read = 0;
     Address peak_tx_bytes = 0;
+    Address scheduled_events = 0, same_tick_events = 0, packed_fills = 0, reserved_returns = 0;
+    Address return_runs = 0, max_return_run = 0;
+    Address consecutive_returns = 0;  // Delivered between calendar polls.
+    Address batched_slice_rows = 0, batched_hbm_grants = 0, batched_descriptor_wakes = 0;
 };
 
 struct ReplicaLocation {
@@ -254,6 +276,9 @@ public:
 
     // HBF 源在本次运行中按整页保留，消费者只能读取登记的有效范围。
     void register_source(Address page_aligned_base, Address valid_bytes);
+    // At a drained request boundary, revoke one page and both cached copies.
+    void release_source_page(Address page);
+    void drain_gpu(const std::function<bool()>& retired);
     // 本地路径使用 HBM 地址，staged 和 direct 使用已登记的 HBF 源地址。
     void read(Route route, Address address, Address bytes, Done done);
     // Delivery synchronously transfers the fragment into the consumer's
@@ -264,6 +289,10 @@ public:
     // A filled cache line or hit competes with GPU bypass traffic on the same
     // physical port. The consumer already owns the destination for these bytes.
     void return_from_l2(Route route, Address address, Address bytes, Done done);
+    // A slice with an already reserved service interval publishes at 'at'.
+    void schedule_l2_return(Time at, Route route, Address address, Address bytes, Done done);
+    // Single-fragment L2 fills need no externally cancellable handle.
+    bool queue_fill(Route route, ReadSpan range, ReadFragment& ready);
     // 同一个消费者的一批范围共用一次准入。返回实际提供数据的副本及代号。
     void read_ranges(Route route, std::vector<ReadSpan> ranges, ReadDone done, ReadFragment fragment = {});
     // 查询当前已发布的副本。结果描述查询时的映射，读取仍由 read 锁定副本。
@@ -287,6 +316,12 @@ public:
     void writeback_page(Address hbm_source, Address hbf_target, Done done);
     void schedule(Time at, std::function<void()> action);
     void schedule(Time at, EventPhase phase, std::function<void()> action);
+    // Only the last action of a publish callback may enter arbitration inline.
+    bool enter_idle_arbitration();
+    // Use a private, initially zero token per producer. False means the
+    // producer must append its work to the previous pending arbitration.
+    bool schedule_or_join(std::uint64_t& previous,std::function<void()> arbitrate);
+    bool quiet_through(Time through) const;
     void run(Time deadline = no_deadline);
     // 到达消费者完成点即停止，保留尚未处理的设备与外层事件。
     void run_until(const std::function<bool()>& completed);

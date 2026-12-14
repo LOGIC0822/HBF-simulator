@@ -52,7 +52,7 @@ public:
         : memory(config, device, observer), prefetch_(memory), local_limit(config.hbm_local_bytes), weight_route(weight_route),
           a_bytes(a_bytes), b_bytes(b_bytes), c_bytes(c_bytes ? c_bytes : a_bytes),
           trace(std::move(observer)), phased_core_(phased_core) {
-        if (device) memory.register_source(0, b_bytes);
+        if (device && b_bytes) memory.register_source(0, b_bytes);
     }
 
     static Time ticks(double ns) {
@@ -64,6 +64,11 @@ public:
     double now() const override { return ns(memory.now()); }
     Time now_fs() const { return memory.now(); }
     bool phased_core() const { return phased_core_; }
+    bool schedule_or_join(std::uint64_t& previous,std::function<void()> arbitrate) {
+        return memory.schedule_or_join(previous,std::move(arbitrate));
+    }
+    bool enter_idle_arbitration() { return memory.enter_idle_arbitration(); }
+    bool quiet_through(Time through) const { return memory.quiet_through(through); }
     void schedule_fs(Time time, EventPhase phase, std::function<void()> event) {
         memory.schedule(time, phase, std::move(event));
     }
@@ -72,6 +77,7 @@ public:
 
     void read_fill(Route route, ReadSpan range, Memory::ReadFragment ready, std::vector<ReadSpan> valid_ranges = {},
                    RequestIdentity identity = {}) {
+        if (valid_ranges.empty() && memory.queue_fill(route, range, ready)) return;
         auto replica = std::make_shared<std::optional<ReplicaLocation>>();
         memory.submit({route, AccessOperation::read, range.address, range.address, range.bytes, identity, std::move(valid_ranges),
                        ReadEndpoint::l2_fill},
@@ -79,6 +85,11 @@ public:
             [range, ready = std::move(ready), replica](Time at, RequestStatus status) {
                 ready(range, at, status == RequestStatus::completed, *replica);
             });
+    }
+
+    bool tracing() const { return bool(trace); }
+    void schedule_l2_return(Time at, Route route, ReadSpan span, Memory::Done done) {
+        memory.schedule_l2_return(at,route,span.address,span.bytes,std::move(done));
     }
 
     void return_l2(Route route, Address address, Address bytes, Event ready) {
@@ -102,6 +113,8 @@ public:
     }
 
     void drain() { memory.run(); }
+    void drain_gpu(const std::function<bool()>& retired) { memory.drain_gpu(retired); }
+    void release_source_page(Address page) { memory.release_source_page(page); }
     void advance_to(Time time) { memory.run(time); }
     void advance_by(Time duration) {
         if (duration >= no_deadline - now_fs()) throw std::overflow_error("GPU event time overflow");
@@ -153,6 +166,9 @@ public:
     }
 
     void set_local_write(LocalWrite callback) { local_write = std::move(callback); }
+    void writeback_page(Address source,Address target,Memory::Done done) {
+        memory.writeback_page(source,target,std::move(done));
+    }
     void register_source(Address base, Address bytes) { memory.register_source(base, bytes); }
 
     void read_access(GpuAccess access, ReadDone done) {

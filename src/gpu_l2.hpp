@@ -34,6 +34,12 @@ struct GpuL2SliceTiming {
     unsigned descriptors_per_slice = 64;  // Waiting and submitted fills share this budget.
     // One slot holds all dirty sectors displaced by one cache mutation.
     unsigned writeback_slots = 0;
+    // Optional payload budget. Descriptors still bound the number of requests.
+    Address fill_bytes_per_slice = 0;
+    // Aggregate L2 store ingress, distinct from the read return ports.
+    bool timed_stores = false;
+    // Optional soft dirty-line limit in each A100 home set. Zero is eviction-only.
+    unsigned dirty_ways = 0;
 };
 
 class GpuL2 {
@@ -60,10 +66,18 @@ public:
         if (slice_timing_.cross_slice_merge_ns &&
             (!std::isfinite(*slice_timing_.cross_slice_merge_ns) || *slice_timing_.cross_slice_merge_ns < 0))
             throw std::invalid_argument("Invalid L2 cross-slice merge window");
+        if (slice_timing_.timed_stores && (!write_back || !supply.phased_core()))
+            throw std::invalid_argument("L2 store ingress requires phased writeback");
         if (write_back && (!write_allocate || compact_local_ || capacity < sector_bytes))
             throw std::invalid_argument("GPU L2 writeback requires sector storage and write allocation");
         if (slice_timing_.writeback_slots && (!write_back || !geometry || !supply.phased_core()))
             throw std::invalid_argument("Finite writeback requires tagged phased writeback");
+        if (slice_timing_.dirty_ways) {
+            if (!write_back || !geometry || !geometry->a100_slices ||
+                slice_timing_.dirty_ways >= geometry->ways || slice_timing_.writeback_slots)
+                throw std::invalid_argument("Early cleaning requires A100 sector writeback without finite slots");
+            dirty_sets_.resize(slice_count * GpuL2Tags::sets_per_slice);
+        }
         supply.set_replica_evicted([this](ReplicaLocation location) { invalidate(location.generation); });
         supply.set_local_write([this, write_allocate](Address address, Address bytes) {
             discard(address, address + bytes);
@@ -99,6 +113,145 @@ public:
     }
     const GpuMemoryIssue* memory_issue() const { return issue_enabled_ ? memory_issue_.get() : nullptr; }
     const GpuMemoryIssue* memory_issue_totals() const { return memory_issue_.get(); }
+    // A cold immutable range, proven by the launch planner to have no
+    // repeated sectors throughout this cache's lifetime. Its tags still
+    // compete for the same ways and evict other data at fill time.
+    void declare_single_use_weights(Route route, Address bytes) {
+        if (!supply.phased_core() || !tags_ || !slice_timing_.independent_return ||
+            slice_timing_.writeback_slots || !bytes || bytes%sector_bytes || occupancy ||
+            descriptors_in_use() || single_use_bytes_ || residency_observer_)
+            throw std::logic_error("Single-use ranges need a fresh, tagged L2");
+        single_use_route_=route;
+        single_use_bytes_=bytes;
+    }
+    Address single_use_rows() const { return single_use_rows_; }
+
+    // Read-only, full-line ranges have identical validity, pending fills and
+    // peer publications for all four sectors. Store one representative mask.
+    void declare_whole_lines(Route route, Address begin, Address bytes) {
+        if (!supply.phased_core() || !tags_ || !slice_timing_.independent_return ||
+            slice_timing_.writeback_slots || !bytes || begin%128 || bytes%128 ||
+            begin>no_deadline-bytes || begin<single_use_bytes_ || occupancy ||
+            descriptors_in_use() || residency_observer_ || whole_count_==whole_.size())
+            throw std::logic_error("Invalid whole-line range");
+        const auto i=whole_count_++;
+        whole_[i]={route,begin,begin+bytes};
+        // Cap this optional index at 20 MiB per operand (8-byte pointers).
+        if (bytes <= (320ULL << 20)) {
+            indexed_[i].resize(bytes/GpuL2Tags::line_bytes);
+            if (route==Route::hbm && begin%page_bytes==0)
+                page_index_[i].resize((bytes+page_bytes-1)/page_bytes,local_pages.end());
+        }
+    }
+    // Session kernels declare *all* views, including writes, before issue.
+    // Clean lines from a previous pass may still reside in either partition.
+    // Restore just overlapping ranges without touching tags' recency or time.
+    void prepare_view(Address begin, Address bytes) {
+        for (auto it=clean_.begin();it!=clean_.end();) {
+            if (!it->live) { it=clean_.erase(it); continue; }
+            if (begin>=it->end || begin+bytes<=it->begin) { ++it; continue; }
+            tags_->expand_resident(Route::hbm,it->begin,it->end,it->whole,
+                [&](Address addr,Mask mask) {
+                    auto& sector=entry({Route::hbm,addr});
+                    if (!sector.valid) {
+                        if (it->live<sector_bytes) throw std::logic_error("Unexpected resident sector");
+                        it->live-=sector_bytes;
+                        ++restored_sectors_;
+                    }
+                    sector.valid|=mask; // two partitions can hold the same sector
+                });
+            if (it->live) throw std::logic_error("Missing clean L2 tags");
+            it=clean_.erase(it);
+        }
+    }
+
+    // Only the GEMM planner uses this after preparing all views. Single-use
+    // B must be cold. Repeated reads can also share a representative when
+    // all resident sector masks already agree, separately in both banks.
+    void begin_read_pass(Address begin, Address bytes, bool single) {
+        if (!supply.phased_core() || supply.tracing() || !tags_ || !tags_->compact_storage() ||
+            !slice_timing_.independent_return || slice_timing_.writeback_slots ||
+            residency_observer_ || begin%page_bytes || !bytes || bytes%page_bytes ||
+            begin>no_deadline-bytes || descriptors_in_use() ||
+            (single && single_use_bytes_) || whole_count_==whole_.size() ||
+            clean_.size()+whole_count_>=8 || (!single && bytes>(320ULL<<20))) return;
+        for (unsigned i=0;i<whole_count_;++i)
+            if (begin<whole_[i].end && whole_[i].begin<begin+bytes) return;
+        for (const auto& r:clean_)
+            if (begin<r.end && r.begin<begin+bytes) return;
+        const auto first=local_pages.lower_bound(begin);
+        const bool warm=first!=local_pages.end() && first->first<begin+bytes;
+        // A cold disjoint range cannot contain dirty sectors. Never collapse
+        // a warm range while its per-sector dirty masks could be lost.
+        if (warm && dirty_sectors_) return;
+        if (single) {
+            if (warm) return;
+            single_use_begin_=begin;
+            single_use_bytes_=begin+bytes;
+            clean_.push_back({begin,begin+bytes,0,false});
+        } else {
+            std::vector<Address> resident;
+            if (warm) {
+                if (!tags_->collapse_full_lines(Route::hbm,begin,begin+bytes)) return;
+                // Grid views are isolated and the previous launch drained.
+                // Switch the host index, preserving occupancy and both LRUs.
+                recent_line_=nullptr;
+                for (auto it=first;it!=local_pages.end() && it->first<begin+bytes;) {
+                    unsigned removed=0;
+                    for (Address a=it->first; a<it->first+page_bytes; a+=GpuL2Tags::line_bytes) {
+                        if (!entries.erase(Key{Route::hbm,a})) continue;
+                        resident.push_back(a);
+                        removed+=sectors_per_line;
+                    }
+                    if (removed!=it->second) throw std::logic_error("Incomplete warm L2 lines");
+                    erase_local_page(it++);
+                }
+                collapsed_rows_+=resident.size();
+            }
+            const auto i=whole_count_++;
+            whole_[i]={Route::hbm,begin,begin+bytes};
+            indexed_[i].resize(bytes/GpuL2Tags::line_bytes);
+            page_index_[i].resize(bytes/page_bytes,local_pages.end());
+            for (auto a:resident) entry({Route::hbm,a}).valid=~Mask{0};
+        }
+    }
+
+    // After drain, clean data needs only the existing tag masks. No LRU
+    // update, eviction, or resource event occurs at this transition.
+    void end_read_pass() {
+        if (!single_use_bytes_ && !whole_count_) return;
+        if (descriptors_in_use() || !deliveries_drained() || !peer_copies_.empty())
+            throw std::logic_error("Undrained L2 weight pass");
+        single_use_begin_=single_use_bytes_=0;
+        for (unsigned i=0;i<whole_count_;++i) {
+            const auto r=whole_[i];
+            Address live=0;
+            for (auto it=local_pages.lower_bound(r.begin);it!=local_pages.end() && it->first<r.end;) {
+                live+=it->second*GpuL2Tags::line_bytes;
+                erase_local_page(it++);
+            }
+            if (live) clean_.push_back({r.begin,r.end,live,true});
+            indexed_[i].clear();
+            page_index_[i].clear();
+        }
+        whole_count_=0;
+    }
+    Address collapsed_rows() const { return collapsed_rows_; }
+    Address restored_sectors() const { return restored_sectors_; }
+    Address whole_rows() const { return whole_rows_; }
+    Address delivery_packets() const { return delivery_packets_; }
+    Address delivery_rows() const { return delivery_rows_; }
+    bool deliveries_drained() const { return deliveries_.empty(); }
+    bool gpu_idle() const {
+        return deliveries_.empty() && peer_copies_.empty() && !descriptors_in_use() &&
+               (!memory_issue_ || memory_issue_->idle()) && !writeback_slots_used_ && writeback_waiters_.empty();
+    }
+
+    // Observe only dirty transitions. Full residency tracing disables clean
+    // read optimizations, so keep this optional observer independent.
+    using WriteObserver = std::function<void(Address, unsigned, bool)>;
+    void observe_writes(WriteObserver cb) { write_observer_ = std::move(cb); }
+
     void observe_residency(GpuL2Tags::Observer cb) {
         if (!tags_) throw std::logic_error("Residency observer requires tag storage");
         residency_observer_ = std::move(cb);
@@ -136,8 +289,18 @@ public:
                         done(at, join->ok);
                     });
         };
-        if (memory_issue()) memory_issue_->enqueue(issue_source(range), supply.now_fs(), start);
-        else start({});
+        auto issue = [this, range, start](GpuMemoryIssue::Completion release) {
+            if (!slice_timing_.timed_stores) return start(std::move(release));
+            // Keep the issue credit until the full span is visible in L2.
+            // A dirty victim uses the HBM queue independently of this store.
+            const auto lookup = add_time(supply.now_fs(),GpuReplaySupply::ticks(lookup_ns_));
+            const auto transfer = GpuReplaySupply::ticks(range.bytes()/bytes_per_ns_);
+            store_free_ = add_time(std::max(store_free_,lookup),std::max<Time>(1,transfer));
+            supply.schedule_fs(store_free_,EventPhase::publish,
+                [start,release=std::move(release)]() mutable { start(std::move(release)); });
+        };
+        if (memory_issue()) memory_issue_->enqueue(issue_source(range), supply.now_fs(), std::move(issue));
+        else issue({});
     }
 
     Address resident_bytes() const { return occupancy; }
@@ -151,11 +314,14 @@ public:
     double slice_return_wait_ns() const { return slice_return_wait_ns_; }
     Address stored_bytes() const { return stored_bytes_; }
     Address dirty_sectors() const { return dirty_sectors_; }
+    Address early_writebacks() const { return early_writebacks_; }
+    Address dirty_allocations() const { return dirty_allocations_; }
     unsigned writeback_slots_used() const { return writeback_slots_used_; }
     unsigned peak_writeback_slots() const { return peak_writeback_slots_; }
     std::uint64_t blocked_writeback_mutations() const { return blocked_writeback_mutations_; }
     Address writeback_pending_mutations() const { return writeback_waiters_.size(); }
 
+    Address peak_fill_bytes() const { return peak_fill_bytes_; }
     unsigned peak_fills() const { return peak_fills_; }
     unsigned peak_fill_readers() const { return peak_fill_readers_; }
     Address reader_retries() const { return reader_retries_; }
@@ -182,6 +348,22 @@ public:
             throw std::invalid_argument("L2 capacity cannot hold a cache allocation");
         trim_to(capacity);
         capacity_ = capacity;
+    }
+
+    // A DMA reader sees HBM, not dirty GPU sectors. Keep the clean cache lines.
+    // Caller drains these writebacks before issuing a read of the source page.
+    void clean_local_page(Address base) {
+        if (base%page_bytes) throw std::invalid_argument("Unaligned L2 clean");
+        if (!dirty_sectors_) return;
+        for (Address offset=0; offset<page_bytes; offset+=sector_bytes) {
+            const Key key{Route::hbm,base+offset};
+            submit_mutation([this,key] {
+                auto* sector=find_sector(key);
+                if (!sector || !sector->dirty) return true;
+                return mutate_with_writeback(slice_timing_.writeback_slots!=0,
+                    [&] { write_dirty(key,*sector,sector->dirty); });
+            });
+        }
     }
 
     void discard_packet(GpuAccess access) {
@@ -429,6 +611,20 @@ private:
             return std::hash<Address>{}((key.base / sector_bytes) * 3 + static_cast<Address>(key.route));
         }
     };
+    struct Region { Route route; Address begin,end; };
+    std::array<Region,2> whole_{};
+    unsigned whole_count_=0;
+    Address whole_rows_=0, collapsed_rows_=0;
+
+    unsigned units(Key key) const {
+        for (unsigned i=0;i<whole_count_;++i) {
+            const auto& r=whole_[i];
+            if (r.route==key.route && key.base>=r.begin && key.base<r.end)
+                return sectors_per_line;
+        }
+        return 1;
+    }
+
     using PeerPublications = std::vector<std::pair<Key, std::uint64_t>>;
     struct SliceReturn {
         unsigned slice;
@@ -446,9 +642,9 @@ private:
     using ReadPtr = std::shared_ptr<CacheRead>;
     using ReadQueue = std::list<ReadPtr>;
 
-    // One suspended cursor owns two indexes into the same wait. The Slice
-    // index orders new descriptor credits. The address index reacts to hits
-    // and merge opportunities without waiting for a new descriptor.
+    // All waiters keep their Slice position. A mask of zero means that
+    // this immutable row has no second requester: only a credit can wake
+    // it. Reusable rows keep the address index for early hits and merges.
     struct DescriptorWait {
         unsigned slice;
         Key key;
@@ -473,12 +669,14 @@ private:
         std::optional<RequestStatus> stop{};
         Fill* waiting_reader = nullptr;
         std::optional<DescriptorWait> descriptor_wait{};
+        std::optional<ReadQueue::iterator> delivery{};
         std::unordered_set<Fill*> joined{};
     };
     struct Reader {
         gpu_replay::Supply::Event receive;
         gpu_replay::Supply::Event abandoned{};
         CacheRead* owner = nullptr;
+        ReadPtr whole{};  // Complete immutable line, one destination per fill.
     };
     struct Fill {
         ReadSpan span;
@@ -534,7 +732,22 @@ private:
     using Blocks = std::pmr::unordered_map<Address, Block>;
     using LocalPages = std::pmr::map<Address, unsigned>;
 
+    // A page of strided rows can recur after thousands of other pages.
+    // Only cache the stable iterator; local_pages still owns the live count.
+    LocalPages::iterator* page_index(Address base) {
+        for (unsigned i=0;i<whole_count_;++i) {
+            const auto& r=whole_[i];
+            if (base>=r.begin && base<r.end && !page_index_[i].empty())
+                return &page_index_[i][(base-r.begin)/page_bytes];
+        }
+        return nullptr;
+    }
+
     LocalPages::iterator lookup_local_page(Address base, bool insert) {
+        if (auto* hint=page_index(base)) {
+            if (*hint==local_pages.end() && insert) *hint=local_pages.try_emplace(base,0).first;
+            return *hint;
+        }
         // Consecutive sectors often belong to the same page. This remembers
         // a map entry only, without merging requests or changing L2 state.
         if (use_page_hint_ && last_page_ != local_pages.end() && last_page_->first == base)
@@ -545,6 +758,7 @@ private:
     }
 
     void erase_local_page(LocalPages::iterator it) {
+        if (auto* hint=page_index(it->first)) *hint=local_pages.end();
         if (it == last_page_) last_page_ = local_pages.end();
         local_pages.erase(it);
     }
@@ -566,7 +780,19 @@ private:
         return recent_line_ = &it->second;
     }
 
+    // Only immutable, fully aligned rows have a fixed representative.
+    // The tag array still determines residency and the LRU eviction order.
+    std::unique_ptr<Sector>* indexed_slot(Key key) {
+        for (unsigned i=0;i<whole_count_;++i) {
+            const auto& r=whole_[i];
+            if (key.route==r.route && key.base>=r.begin && key.base<r.end && !indexed_[i].empty())
+                return &indexed_[i][(key.base-r.begin)/GpuL2Tags::line_bytes];
+        }
+        return nullptr;
+    }
+
     Sector* find_sector(Key key) {
+        if (auto* ptr=indexed_slot(key)) return ptr->get();
         auto* line = find_line(key);
         if (!line) return nullptr;
         auto& sector = slot(*line, key);
@@ -574,6 +800,17 @@ private:
     }
 
     Sector& entry(Key key) {
+        if (auto* ptr=indexed_slot(key)) {
+            if (!*ptr) {
+                if (retired_lines_.empty()) *ptr=std::make_unique<Sector>(&storage_);
+                else {
+                    *ptr=std::move(retired_lines_.back());
+                    retired_lines_.pop_back();
+                }
+                if (key.route==Route::hbm) ++lookup_local_page(page(key),true)->second;
+            }
+            return **ptr;
+        }
         const auto line = line_key(key);
         if (!recent_line_ || !(recent_key_ == line)) {
             recent_line_ = &entries.try_emplace(line).first->second;
@@ -593,6 +830,17 @@ private:
             auto local = lookup_local_page(page(key), false);
             if (--local->second == 0) erase_local_page(local);
         }
+        if (auto* ptr=indexed_slot(key)) {
+            // Immutable, full-line slots are erased only after the last
+            // pending fill and peer reference have been removed. Recycling
+            // retains vector storage, never residency or a merge target.
+            auto& line=**ptr;
+            if (line.valid || line.dirty || line.generation || !line.pending.empty())
+                throw std::logic_error("Recycling a live GPU cache line");
+            if (retired_lines_.size()<4096) retired_lines_.push_back(std::move(*ptr));
+            else ptr->reset();
+            return;
+        }
         auto* line = find_line(key);
         slot(*line, key).reset();
         if (--line->occupied == 0) {
@@ -608,7 +856,20 @@ private:
     static Address page(Key key) { return key.base - key.base % page_bytes; }
 
     template <typename Visit, typename WholePage>
-    void visit_access(GpuAccess access, Visit visit, WholePage whole_page, Cursor* position = nullptr) {
+    void visit_access(GpuAccess access, Visit visit, WholePage whole_page, Cursor* position = nullptr,
+                      unsigned group=1) {
+        if constexpr (std::is_same_v<std::invoke_result_t<Visit, Key, Mask>, bool>) {
+            if (group==sectors_per_line) {
+                if (!position || access.address%128 || access.span_bytes!=128 || access.stride%128)
+                    throw std::logic_error("Partial access to compressed L2 line");
+                for (;position->row<access.spans;++position->row) {
+                    Key key{access.route,access.address+position->row*access.stride};
+                    if (!visit(key,~Mask{0})) return;
+                    ++whole_rows_;
+                }
+                return;
+            }
+        }
         for (unsigned row = position ? position->row : 0; row < access.spans; ++row) {
             const auto row_base = access.address + row * access.stride;
             auto cursor = row_base + (position && row == position->row ? position->offset : 0);
@@ -698,13 +959,79 @@ private:
         writeback_waiters_.push_back(std::move(attempt));
     }
 
+    // This queue tracks dirty lifetimes only. Cache hits, copies, validity
+    // and the replacement order still belong to the normal tag array.
+    struct DirtySet {
+        struct Line { Address base; unsigned sectors; };
+        std::array<Line,16> lines{};
+        unsigned count = 0;
+
+        unsigned find(Address base) const {
+            unsigned i = 0;
+            while (i < count && lines[i].base != base) ++i;
+            return i;
+        }
+        void remove(Address base, unsigned bit) {
+            const unsigned i = find(base);
+            if (i == count || !(lines[i].sectors & bit))
+                throw std::logic_error("Untracked dirty sector");
+            lines[i].sectors &= ~bit;
+            if (lines[i].sectors) return;
+            for (unsigned j=i+1; j<count; ++j) lines[j-1] = lines[j];
+            --count;
+        }
+    };
+
+    DirtySet& dirty_set(Address base) {
+        const auto bank = tags_->request_partition(base, -1);
+        const auto set = tags_->set(base, bank);
+        return dirty_sets_[bank * GpuL2Tags::slices_per_partition * GpuL2Tags::sets_per_slice + set];
+    }
+
+    static unsigned dirty_bit(Address address) {
+        return 1u << (address / sector_bytes % sectors_per_line);
+    }
+
+    void admit_dirty(Key key) {
+        const auto base = line_key(key).base;
+        auto& set = dirty_set(base);
+        const auto bit = dirty_bit(key.base);
+        const unsigned idx = set.find(base);
+        if (idx != set.count) {
+            set.lines[idx].sectors |= bit;
+            return;
+        }
+        // Oldest first-dirty line. Clean only its dirty sectors through the
+        // same HBM queue as eviction. A later store opens a new lifetime.
+        if (set.count == slice_timing_.dirty_ways) {
+            const auto oldest = set.lines[0];
+            for (unsigned j=0; j<sectors_per_line; ++j) {
+                if (!(oldest.sectors & (1u << j))) continue;
+                const Key victim{Route::hbm, oldest.base + j*sector_bytes};
+                auto* data = find_sector(victim);
+                if (!data || !data->dirty || (data->dirty & ~data->valid))
+                    throw std::logic_error("Missing dirty data during early cleaning");
+                write_dirty(victim,*data,data->dirty);
+                ++early_writebacks_;
+            }
+            if (set.count >= slice_timing_.dirty_ways)
+                throw std::logic_error("Early cleaning did not free a dirty line");
+        }
+        set.lines[set.count++] = {base,bit};
+    }
+
     void store_sector(Key key, Mask mask) {
         auto& sector = entry(key);
         if (tags_) tags_->discard(key.route, key.base, mask);
         cancel_peer_copies(key, mask);
         for (auto& pending : sector.pending) pending.mask &= ~mask;
         fill(key, sector, mask, {});
-        if (!sector.dirty) ++dirty_sectors_;
+        if (!sector.dirty) {
+            if (!dirty_sets_.empty()) admit_dirty(key);
+            ++dirty_sectors_;
+            ++dirty_allocations_;
+        }
+        if (write_observer_) write_observer_(key.base, mask, false);
         sector.dirty |= mask;
         trace_residency("sector_dirty", key, mask);
     }
@@ -734,6 +1061,9 @@ private:
 
     void write_dirty(Key key, Sector& sector, Mask lost) {
         if (!(sector.dirty & lost)) return;
+        if (!dirty_sets_.empty())
+            dirty_set(key.base).remove(line_key(key).base,dirty_bit(key.base));
+        if (write_observer_) write_observer_(key.base, sector.dirty, true);
         trace_residency("sector_writeback", key, sector.dirty);
         if (slice_timing_.writeback_slots) {
             if (!current_writeback_) throw std::logic_error("Dirty GPU L2 eviction needs reserved writeback");
@@ -808,7 +1138,7 @@ private:
     template<typename Account>
     static void add_fragments(std::deque<Fill>& fragments, Key key, Sector& sector, Mask missing,
                               int requester, double now, CachePolicy policy, bool phased, unsigned home,
-                              Account account) {
+                              Account account, unsigned group) {
         const auto shift = missing >> __builtin_ctz(missing);
         if (phased && (shift & (shift + 1)) != 0) {
             fragments.push_back({{key.base, sector_bytes}, {key}, {}});
@@ -832,7 +1162,7 @@ private:
             const Mask remaining = missing >> begin;
             const auto length = remaining == ~Mask{0} ? sector_bytes : __builtin_ctz(~remaining);
             const auto address = key.base + begin;
-            auto& fill = append_fragment(fragments, key.route, address, length, phased, home);
+            auto& fill = append_fragment(fragments, key.route, address, length*group, phased, home);
             fill.ingress_partition = requester;
             fill.lookup_ns = now;
             const Mask mask = bits(begin, length);
@@ -851,6 +1181,23 @@ private:
 
     auto tag_eviction() {
         return [this](Route route, Address base, Mask mask) {
+            if (route==Route::hbm) for (auto& r:clean_) {
+                if (base<r.begin || base>=r.end) continue;
+                const Address bytes=r.whole ? GpuL2Tags::line_bytes : sector_bytes;
+                if (mask!=~Mask{0} || r.live<bytes || occupancy<bytes)
+                    throw std::logic_error("Invalid clean weight eviction");
+                occupancy-=bytes;
+                r.live-=bytes;
+                evicted_sectors_+=bytes/sector_bytes;
+                return;
+            }
+            if (base>=single_use_begin_ && base<single_use_bytes_ && route==single_use_route_) {
+                if (mask!=~Mask{0} || occupancy<sector_bytes)
+                    throw std::logic_error("Invalid single-use eviction");
+                occupancy-=sector_bytes;
+                ++evicted_sectors_;
+                return;
+            }
             const Key key{route, base};
             auto* found = find_sector(key);
             if (!found) throw std::logic_error("Evicted GPU L2 tag has no data");
@@ -861,7 +1208,7 @@ private:
                 sector.valid &= ~mask;
             } else {
                 evict(key, sector);
-                ++evicted_sectors_;
+                evicted_sectors_+=units(key);
                 if (sector.pending.empty()) erase(key);
             }
         };
@@ -908,23 +1255,62 @@ private:
         }
     }
 
+    Time reserve_slice(Time sample, unsigned slice, Address bytes, Route route, Address address) {
+        auto& port = slice_returns_[slice];
+        const auto start = std::max(port.free_fs, sample);
+        slice_return_wait_ns_ += static_cast<double>(start - sample) / fs_per_ns;
+        if (address < (128ULL << 10)) {
+            supply.emit({sample, "probe_slice_enqueued", route, address, bytes, 0});
+            supply.emit({start, "probe_slice_service", route, address, bytes, 0});
+        }
+        port.bytes += bytes;
+        // Only the service duration is invariant. The port start and
+        // completion time still depend on every preceding reservation.
+        if (bytes!=slice_width_) {
+            slice_duration_=GpuReplaySupply::ticks(bytes * (slice_count / bytes_per_ns_));
+            slice_width_=bytes;
+        }
+        port.free_fs = add_time(start,slice_duration_);
+        return port.free_fs;
+    }
+
     void return_slices(double now, SliceReturns returns, gpu_replay::Supply::Event ready,
                        Route route = Route::hbm) {
         if (supply.phased_core() && !returns.empty()) {
-            auto left = std::make_shared<std::size_t>(returns.size());
-            const auto consume = [left, ready](double at) { if (--*left == 0) ready(at); };
             const auto sample = GpuReplaySupply::ticks(now);
-            for (auto& response : returns) {
-                auto& port = slice_returns_[response.slice];
-                const auto start = std::max(port.free_fs, sample);
-                slice_return_wait_ns_ += static_cast<double>(start - sample) / fs_per_ns;
-                if (response.address < (128ULL << 10)) {
-                    supply.emit({sample, "probe_slice_enqueued", route, response.address, response.bytes, 0});
-                    supply.emit({start, "probe_slice_service", route, response.address, response.bytes, 0});
+            if (returns.size()==1 && returns.front().publications.empty()) {
+                const auto& row=returns.front();
+                const auto end=reserve_slice(sample,row.slice,row.bytes,route,row.address);
+                if (!supply.tracing()) {
+                    supply.schedule_l2_return(end,route,{row.address,row.bytes},
+                        [ready=std::move(ready)](Time at,bool ok) {
+                            if (!ok) throw std::runtime_error("L2 return failed");
+                            ready(static_cast<double>(at)/fs_per_ns);
+                        });
+                    return;
                 }
-                port.bytes += response.bytes;
-                port.free_fs = add_time(start, GpuReplaySupply::ticks(response.bytes * (slice_count / bytes_per_ns_)));
-                supply.schedule_fs(port.free_fs, EventPhase::publish,
+                supply.schedule_fs(end,EventPhase::publish,
+                    [this,route,addr=row.address,n=row.bytes,ready=std::move(ready)]() mutable {
+                        if (addr < (128ULL << 10))
+                            supply.emit({supply.now_fs(),"probe_slice_complete",route,addr,n,0});
+                        supply.return_l2(route,addr,n,std::move(ready));
+                    });
+                return;
+            }
+            struct Join { std::size_t left; gpu_replay::Supply::Event ready; };
+            auto join=std::make_shared<Join>(Join{returns.size(),std::move(ready)});
+            const auto consume = [join](double at) { if (--join->left == 0) join->ready(at); };
+            for (auto& response : returns) {
+                const auto end=reserve_slice(sample,response.slice,response.bytes,route,response.address);
+                if (!supply.tracing() && response.publications.empty()) {
+                    supply.schedule_l2_return(end,route,{response.address,response.bytes},
+                        [consume](Time at,bool ok) {
+                            if (!ok) throw std::runtime_error("L2 return failed");
+                            consume(static_cast<double>(at)/fs_per_ns);
+                        });
+                    continue;
+                }
+                supply.schedule_fs(end, EventPhase::publish,
                     [this, response = std::move(response), consume, route] {
                         publish_peer_copies(response.publications);
                         if (response.address < (128ULL << 10))
@@ -993,12 +1379,48 @@ private:
 
     void resume_read(const ReadPtr& read, std::optional<unsigned> descriptor_grant = {}) {
         if (read->finished || read->stop) return;
+        if (single_use_bytes_ && read->access.route==single_use_route_ &&
+            read->access.address>=single_use_begin_ && read->access.address<single_use_bytes_) {
+            lookup_single_use(read,descriptor_grant);
+            return;
+        }
         lookup(read->access, read->weight, read->stats, {}, supply.now(), read->copies, read->requester,
                read->replicate, {}, read, descriptor_grant);
     }
 
-    void finish_read(const ReadPtr& read, double at) {
-        if (read->finished || read->returning || (!read->submitted && !read->stop)) return;
+    // Stable list nodes keep callbacks small. Reuse a node only after the
+    // previous packet has left its queue and its owning reference has moved.
+    ReadQueue::iterator enqueue_read(ReadQueue& queue,const ReadPtr& read) {
+        if (idle_nodes_.empty()) queue.push_back(read);
+        else {
+            queue.splice(queue.end(),idle_nodes_,idle_nodes_.begin());
+            queue.back()=read;
+        }
+        return std::prev(queue.end());
+    }
+
+    ReadPtr dequeue_read(ReadQueue& queue,ReadQueue::iterator item) {
+        auto read=std::move(*item);
+        idle_nodes_.splice(idle_nodes_.end(),queue,item);
+        return read;
+    }
+
+    // All outstanding rows of an immutable packet share one strong reference.
+    // Each still releases its own credits and calls finish_batch at arrival.
+    const ReadPtr* delivery_slot(const ReadPtr& read) {
+        if (!read->delivery) {
+            read->delivery=enqueue_read(deliveries_,read);
+            ++delivery_packets_;
+        }
+        return &**read->delivery;
+    }
+
+    void finish_read(const ReadPtr& source, double at) {
+        if (source->finished || source->returning || (!source->submitted && !source->stop)) return;
+        // A completion can issue more reads synchronously. Hold the owner
+        // locally before reusing its slot and entering the consumer.
+        auto read=source->delivery ? dequeue_read(deliveries_,*source->delivery) : source;
+        read->delivery.reset();
         read->finished = true;
         if (read->id) tracked_.erase(read->id);
         const auto status = read->stop.value_or(RequestStatus::completed);
@@ -1037,18 +1459,21 @@ private:
 
     void enqueue_descriptor_wait(const ReadPtr& read, unsigned slice, Key key, Mask mask) {
         auto& by_slice = descriptor_wait_[slice];
-        auto& by_address = descriptor_address_wait_[key];
-        by_slice.push_back(read);
-        by_address.push_back(read);
-        read->descriptor_wait = DescriptorWait{slice, key, mask, std::prev(by_slice.end()), std::prev(by_address.end())};
+        read->descriptor_wait = DescriptorWait{slice, key, mask, enqueue_read(by_slice,read), {}};
+        if (mask) {
+            auto& by_address = descriptor_address_wait_[key];
+            read->descriptor_wait->by_address=enqueue_read(by_address,read);
+        }
     }
 
     void unlink_descriptor_wait(CacheRead& read) {
         const auto wait = *read.descriptor_wait;
-        auto by_address = descriptor_address_wait_.find(wait.key);
-        by_address->second.erase(wait.by_address);
-        if (by_address->second.empty()) descriptor_address_wait_.erase(by_address);
-        descriptor_wait_[wait.slice].erase(wait.by_slice);
+        if (wait.mask) {
+            auto by_address = descriptor_address_wait_.find(wait.key);
+            dequeue_read(by_address->second,wait.by_address);
+            if (by_address->second.empty()) descriptor_address_wait_.erase(by_address);
+        }
+        dequeue_read(descriptor_wait_[wait.slice],wait.by_slice);
         read.descriptor_wait.reset();
     }
 
@@ -1070,16 +1495,25 @@ private:
         --descriptors_live_[slice];
         if (descriptor_pump_[slice] || descriptor_wait_[slice].empty()) return;
         descriptor_pump_[slice] = true;
-        supply.schedule_fs(supply.now_fs(), EventPhase::arbitrate, [this, slice] {
-            auto& waiting = descriptor_wait_[slice];
-            while (!waiting.empty() && descriptors_live_[slice] < slice_timing_.descriptors_per_slice) {
-                auto read = waiting.front();
-                unlink_descriptor_wait(*read);
-                ++descriptor_credit_wakes_;
-                resume_read(read, slice);
+        // Each Slice already has a single outstanding wake. Link only
+        // adjacent wakes and recheck live capacity when each turn arrives.
+        descriptor_next_[slice]=slice_count;
+        const bool first=supply.schedule_or_join(descriptor_stamp_,[this,slice] {
+            for (auto s=slice;s<slice_count;) {
+                const auto next=descriptor_next_[s];
+                auto& waiting=descriptor_wait_[s];
+                while (!waiting.empty() && descriptors_live_[s]<slice_timing_.descriptors_per_slice) {
+                    auto read=waiting.front();
+                    unlink_descriptor_wait(*read);
+                    ++descriptor_credit_wakes_;
+                    resume_read(read,s);
+                }
+                descriptor_pump_[s]=false;
+                s=next;
             }
-            descriptor_pump_[slice] = false;
         });
+        if (!first) descriptor_next_[descriptor_tail_]=slice;
+        descriptor_tail_=slice;
     }
 
     void unlink_waiter(CacheRead& read) {
@@ -1124,6 +1558,8 @@ private:
                 wake_readers(*fill, true);
                 start.erase(it);
                 release_descriptor(home);
+                // A cancelled large head can unblock a smaller fill.
+                if (slice_timing_.fill_bytes_per_slice) admit_fills(home);
             }
             for (const auto& notify : detached) notify(supply.now());
         }
@@ -1140,6 +1576,23 @@ private:
         if (readers == slice_timing_.readers_per_fill) ++full_reader_lists_;
     }
 
+    void attach_line(Fill& fill,const ReadPtr& read) {
+        if (fill.span.bytes!=GpuL2Tags::line_bytes || fill.consumers.size()>=slice_timing_.readers_per_fill)
+            throw std::logic_error("Invalid shared full-line fill");
+        add_reader(fill,{},{},read);
+        fill.consumers.back().whole=read;
+        ++read->returning;
+    }
+
+    void issue_fills(const std::shared_ptr<std::deque<Fill>>& fragments, Route route) {
+        for (auto& fill : *fragments) {
+            if (fill.span.address < (128ULL << 10))
+                supply.emit({supply.now_fs(),"probe_fill_enqueue",route,fill.span.address,fill.span.bytes,0});
+            fill_wait_[fill.home].push_back({fragments, &fill});
+            admit_fills(fill.home);
+        }
+    }
+
     void lookup(GpuAccess access, bool weight, GpuCacheStats& total,
                 gpu_replay::Supply::Event ready, double now, unsigned copies, int requester, bool replicate,
                 gpu_replay::Supply::Event failed, const ReadPtr& read = {}, std::optional<unsigned> descriptor_grant = {}) {
@@ -1148,14 +1601,41 @@ private:
         const bool sliced = slice_timing_.independent_return;
         const bool phased = supply.phased_core();
         const auto route = access.route;
+        const unsigned group=units({route,access.address});
+        // The planner proves that the immutable operand is accessed as
+        // disjoint full rows. No two rows of this packet can join one fill.
+        const bool lines=group==sectors_per_line && copies==1 && phased && sliced &&
+                         read && !read->id && access.cache==CachePolicy::cached &&
+                         (access.spans==1 || access.stride>GpuL2Tags::line_bytes);
+        const auto sector_copies=group*copies;
         bool needs_remote = false;
         SliceReturns local_returns, remote_returns;
         PeerPublications peer_publications;
+        // One-based positions keep the original first-touch order in the
+        // vectors. Local and peer returns have different publication times.
+        using HitPositions=std::array<unsigned char,slice_count>;
+        HitPositions local_positions{}, remote_positions{};
+        const auto account_hit=[&](SliceReturns& rows,HitPositions& positions,Address address,
+                                   unsigned home,unsigned provider,Mask mask) -> SliceReturn* {
+            if (!sliced || !mask) return nullptr;
+            // Independent slice timing requires the A100 mapping, where
+            // both partitions have the same slice number within the bank.
+            constexpr auto per_bank=GpuL2Tags::slices_per_partition;
+            const auto slice=provider*per_bank+home%per_bank;
+            auto& pos=positions[slice];
+            if (!pos) {
+                rows.push_back({slice,0,{},address});
+                pos=static_cast<unsigned char>(rows.size());
+            }
+            auto& row=rows[pos-1];
+            row.bytes+=static_cast<Address>(__builtin_popcount(mask))*sector_copies;
+            return &row;
+        };
         const auto account_return = [&](SliceReturns& returns, Address address, int provider, Mask mask)
             -> SliceReturn* {
             if (!sliced || !mask) return nullptr;
             const auto slice = tags_->slice(address, provider);
-            const auto bytes = static_cast<Address>(__builtin_popcount(mask)) * copies;
+            const auto bytes = static_cast<Address>(__builtin_popcount(mask)) * sector_copies;
             auto found = std::find_if(returns.begin(), returns.end(), [slice](const auto& item) {
                 return item.slice == slice;
             });
@@ -1172,9 +1652,11 @@ private:
             const auto home = sliced ? tags_->slice(key.base, -1) : 0;
             const bool descriptor_blocked = read && (descriptors_live_[home] == slice_timing_.descriptors_per_slice ||
                 (!descriptor_wait_[home].empty() && descriptor_grant != home));
+            Sector* existing=nullptr;
             if (read && (full_reader_lists_ || descriptor_blocked)) {
                 Mask needed = wanted;
-                if (auto* sector = find_sector(key)) {
+                existing=find_sector(key);
+                if (auto* sector=existing) {
                     needed &= ~sector->valid;
                     for (const auto& pending : sector->pending) {
                         if (!(needed & pending.mask) || !can_merge(key, requester, *pending.operation, now)) continue;
@@ -1194,21 +1676,21 @@ private:
                     return false;
                 }
             }
-            processed += __builtin_popcount(wanted);
-            auto& sector = entry(key);
+            processed += __builtin_popcount(wanted)*group;
+            auto& sector = existing ? *existing : entry(key);
             const Mask hit = wanted & sector.valid;
             trace_residency("sector_lookup_miss", key, wanted & ~hit, requester);
             if (count_sectors_) {
-                total.request_sectors += copies;
-                if (hit == wanted) total.ready_hit_sectors += copies;
+                total.request_sectors += sector_copies;
+                if (hit == wanted) total.ready_hit_sectors += sector_copies;
                 if (wanted & ~hit) {
-                    total.lookup_miss_sectors += copies;
-                    ++total.unique_lookup_miss_sectors;
-                    total.batch_duplicate_miss_sectors += copies - 1;
+                    total.lookup_miss_sectors += sector_copies;
+                    total.unique_lookup_miss_sectors += group;
+                    total.batch_duplicate_miss_sectors += group*(copies-1);
                 }
             }
             if (hit) {
-                const auto bytes = static_cast<Address>(__builtin_popcount(hit)) * copies;
+                const auto bytes = static_cast<Address>(__builtin_popcount(hit)) * sector_copies;
                 total.hit += bytes;
                 if (weight) total.weight_hit += bytes;
                 if (tags_) {
@@ -1216,15 +1698,16 @@ private:
                     const auto remote = tags_->peer_hit_mask(key.route, key.base, hit, requester);
                     if (remote) {
                         needs_remote = true;
-                        if (count_sectors_) total.remote_hit_sectors += copies;
-                        auto* response = account_return(remote_returns, key.base, int(1 - local), remote);
+                        if (count_sectors_) total.remote_hit_sectors += sector_copies;
+                        auto* response = account_hit(remote_returns,remote_positions,key.base,home,1-local,remote);
                         // Reads may still use the peer while the destination copy is in flight.
                         if (replicate && tags_->copies_peer_hits())
                             queue_peer_copy(key, local, remote, response ? response->publications : peer_publications);
                     }
-                    account_return(local_returns, key.base, int(local), hit & ~remote);
+                    account_hit(local_returns,local_positions,key.base,home,local,hit & ~remote);
                 } else lru.splice(lru.begin(), lru, sector.position);
                 wanted &= ~hit;
+                if (!wanted) return true;
             }
             // Both ingress partitions can still use an early in-flight
             // fill. A late join is an optional sensitivity, for HBM reads.
@@ -1238,25 +1721,29 @@ private:
                     continue;
                 }
                 trace_residency("sector_join", key, joined, requester);
-                total.merged += static_cast<Address>(__builtin_popcount(joined)) * copies;
-                account_return(dependencies[pending.operation], key.base, phased ? requester : -1, joined);
+                total.merged += static_cast<Address>(__builtin_popcount(joined)) * sector_copies;
+                if (lines) attach_line(*pending.operation,read);
+                else account_return(dependencies[pending.operation], key.base, phased ? requester : -1, joined);
                 if (access.cache != CachePolicy::lookup_only) pending.allocate |= joined;
                 if (access.cache == CachePolicy::cached) pending.normal |= joined;
                 wanted &= ~joined;
             }
             if (!wanted) {
-                if (count_sectors_ && missing_after_lookup) ++total.in_flight_join_sectors;
+                if (count_sectors_ && missing_after_lookup) total.in_flight_join_sectors += group;
                 return true;
             }
-            if (late_join) ++late_cross_slice_refills_;
+            if (late_join) late_cross_slice_refills_ += group;
             if (!fragments) fragments = std::make_shared<std::deque<Fill>>();
-            const auto bytes = static_cast<Address>(__builtin_popcount(wanted));
+            const auto bytes = static_cast<Address>(__builtin_popcount(wanted))*group;
             total.misses += bytes;
             total.merged += bytes * (copies - 1);
-            if (count_sectors_ && key.route == Route::hbm) ++total.new_hbm_sectors;
+            if (count_sectors_ && key.route == Route::hbm) total.new_hbm_sectors += group;
             const auto previous = fragments->size();
             trace_residency("sector_new_fill", key, wanted, requester);
-            add_fragments(*fragments, key, sector, wanted, requester, now, access.cache, phased, home, account_return);
+            add_fragments(*fragments, key, sector, wanted, requester, now, access.cache, phased, home,
+                [&](SliceReturns& rows, Address addr, int provider, Mask mask) {
+                    if (!lines) account_return(rows,addr,provider,mask);
+                },group);
             if (read) {
                 if (fragments->size() != previous) {
                     fragments->back().identity = access.identity;
@@ -1304,8 +1791,33 @@ private:
             }
             if (count_sectors_) total.request_sectors += sectors * copies;
             return true;
-        }, read ? &read->cursor : &legacy_position);
+        }, read ? &read->cursor : &legacy_position,group);
 
+        if (lines) {
+            // A cache hit still competes for the local or peer slice. A miss
+            // publishes each row independently, even when several CTAs join it.
+            read->submitted=read->cursor.row==access.spans;
+            if (!local_returns.empty()) {
+                ++read->returning;
+                return_hits(now,std::move(local_returns),read);
+            }
+            if (!remote_returns.empty()) {
+                ++read->returning;
+                supply.schedule(now+remote_hit_ns_,
+                    [this,returns=std::move(remote_returns),read](double at) mutable {
+                        return_hits(at,std::move(returns),read);
+                    });
+            }
+            if (fragments) {
+                for (auto& fill:*fragments) {
+                    fill.replica_partition=replicate ? requester : -1;
+                    attach_line(fill,read);
+                }
+                issue_fills(fragments,route);
+            }
+            finish_read(read,now);
+            return;
+        }
         if (read) {
             read->submitted = read->cursor.row == access.spans;
             if (!processed) {
@@ -1331,20 +1843,28 @@ private:
             else ready(now);
             return;
         }
-        struct ReturnCount { std::size_t remaining; bool failed = false; };
+        // All fragment listeners share one final continuation. Copying the
+        // entire chain for every sector creates unnecessary heap allocations.
+        struct ReturnCount {
+            std::size_t remaining;
+            gpu_replay::Supply::Event ready;
+            ReadPtr read;
+            bool failed=false;
+        };
         auto count = std::make_shared<ReturnCount>(ReturnCount{
-            dependencies.size() + (fragments ? fragments->size() : 0) + !local_returns.empty() + !remote_returns.empty()});
-        const auto consume = [count, read, this, ready = std::move(ready)](double at) {
+            dependencies.size() + (fragments ? fragments->size() : 0) + !local_returns.empty() + !remote_returns.empty(),
+            std::move(ready), read});
+        const auto consume = [count, this](double at) {
             if (--count->remaining == 0) {
-                if (read && count->failed) finish_batch(read, at, false);
-                else ready(at);
+                if (count->read && count->failed) finish_batch(count->read, at, false);
+                else count->ready(at);
             }
         };
-        const gpu_replay::Supply::Event abandoned = read ? gpu_replay::Supply::Event([count, consume, read, this](double at) {
-            count->failed = true;
-            if (!read->stop) {
-                read->stop = RequestStatus::failed;
-                unlink_waiter(*read);
+        const gpu_replay::Supply::Event abandoned = read ? gpu_replay::Supply::Event([consume, state=count, this](double at) {
+            state->failed = true;
+            if (!state->read->stop) {
+                state->read->stop = RequestStatus::failed;
+                unlink_waiter(*state->read);
             }
             consume(at);
         }) : std::move(failed);
@@ -1365,21 +1885,13 @@ private:
             add_reader(*dependency, deliver(std::move(returns)), abandoned, read);
         if (!fragments) return;
         std::vector<ReadSpan> ranges;
-        ranges.reserve(fragments->size());
+        if (!phased) ranges.reserve(fragments->size());
         for (auto& fragment : *fragments) {
             fragment.replica_partition = replicate && access.cache != CachePolicy::lookup_only ? requester : -1;
-            ranges.push_back(fragment.span);
+            if (!phased) ranges.push_back(fragment.span);
             add_reader(fragment, deliver(std::move(fragment.returns)), abandoned, read);
         }
-        if (phased) {
-            for (auto& fill : *fragments) {
-                if (fill.span.address < (128ULL << 10))
-                    supply.emit({supply.now_fs(),"probe_fill_enqueue",route,fill.span.address,fill.span.bytes,0});
-                fill_wait_[fill.home].push_back({fragments, &fill});
-                admit_fills(fill.home);
-            }
-            return;
-        }
+        if (phased) return issue_fills(fragments,route);
         // 每个物理片段独立就绪。后来合并的读取只等待自身需要的片段。
         supply.read_fragments(access.route, std::move(ranges),
             [this, fragments](ReadSpan span, Time at, bool ok, auto replica) {
@@ -1397,14 +1909,147 @@ private:
     struct QueuedFill {
         std::shared_ptr<std::deque<Fill>> storage;
         Fill* fill;
+        ReadPtr single{};
+        Address address=0;
     };
+
+    // 对齐且不重读的行无需逐扇区建立等待者。每行仍独立申请描述符和
+    // 填充槽，受阻时保留当前行，下次从该处继续。
+    void lookup_single_use(const ReadPtr& read, std::optional<unsigned> grant) {
+        const auto& a=read->access;
+        const auto width=a.span_bytes;
+        if (!read->weight || read->copies!=1 || read->id || a.cache!=CachePolicy::cached ||
+            width%sector_bytes || a.address%sector_bytes || a.address%128+width>128 ||
+            (a.spans>1 && (a.stride%128 || a.stride<=width)) ||
+            a.address+(a.spans-1)*a.stride+width>single_use_bytes_)
+            throw std::logic_error("Invalid single-use access");
+        const auto n=width/sector_bytes;
+        auto& stats=read->stats;
+        for (auto& row=read->cursor.row;row<a.spans;++row) {
+            const auto address=a.address+row*a.stride;
+            const auto home=tags_->slice(address,-1);
+            if (descriptors_live_[home]==slice_timing_.descriptors_per_slice ||
+                (!descriptor_wait_[home].empty() && grant!=home)) {
+                ++descriptor_retries_;
+                enqueue_descriptor_wait(read,home,{a.route,address},0);
+                return;
+            }
+            if (grant==home) grant.reset();
+            ++single_use_rows_;
+            stats.misses+=width;
+            if (count_sectors_) {
+                stats.request_sectors+=n;
+                stats.lookup_miss_sectors+=n;
+                stats.unique_lookup_miss_sectors+=n;
+                if (a.route==Route::hbm) stats.new_hbm_sectors+=n;
+            }
+            peak_descriptors_=std::max(peak_descriptors_,++descriptors_live_[home]);
+            peak_fill_readers_=std::max(peak_fill_readers_,1u);
+            ++read->returning;
+            if (fill_wait_[home].empty() && reserve_fill(home,width)) {
+                submit_single(read,address);
+            } else {
+                fill_wait_[home].push_back({{},nullptr,read,address});
+            }
+        }
+        read->submitted=true;
+        finish_read(read,supply.now());
+    }
+
+    void finish_single_use(const ReadPtr& read, unsigned home, ReadSpan span, bool ok) {
+        const auto route=read->access.route;
+        if (ok) {
+            tags_->fill_once(route,span.address,span.bytes,read->requester,tag_eviction());
+            occupancy+=span.bytes;
+            if (!clean_.empty()) clean_.back().live+=span.bytes;
+        }
+        release_fill(home,span.bytes);
+        return_row(read,span,ok,false);
+    }
+
+    void schedule_row(Time end,ReadSpan span,const ReadPtr& read) {
+        ++delivery_rows_;
+        supply.schedule_l2_return(end,read->access.route,span,[this,slot=delivery_slot(read)](Time tick,bool ok) {
+            finish_batch(*slot,static_cast<double>(tick)/fs_per_ns,ok);
+        });
+    }
+
+    // The packet already waits for its last row. Reuse that counter rather
+    // than allocate another join for a vector of independent slice hits.
+    void return_hits(double now,SliceReturns rows,const ReadPtr& read) {
+        const auto route=read->access.route;
+        if (supply.tracing() || std::any_of(rows.begin(),rows.end(),
+                [](const auto& r) { return !r.publications.empty(); })) {
+            return_slices(now,std::move(rows),[this,read](double at) { finish_batch(read,at,true); },route);
+            return;
+        }
+        // The lookup has reserved one completion, including the remote delay.
+        read->returning+=static_cast<unsigned>(rows.size())-1;
+        const auto sample=GpuReplaySupply::ticks(now);
+        for (const auto& row:rows) {
+            const auto end=reserve_slice(sample,row.slice,row.bytes,route,row.address);
+            schedule_row(end,{row.address,row.bytes},read);
+        }
+    }
+
+    void return_row(const ReadPtr& read, ReadSpan span, bool ok, bool shared) {
+        if (!ok) return finish_batch(read,supply.now(),false);
+        const auto route=read->access.route;
+        const auto slice=tags_->slice(span.address,read->requester);
+        const auto at=shared ? GpuReplaySupply::ticks(supply.now()) : supply.now_fs();
+        const auto end=reserve_slice(at,slice,span.bytes,route,span.address);
+        if (!supply.tracing()) return schedule_row(end,span,read);
+        supply.schedule_fs(end,EventPhase::publish,[this,read,span,route,shared] {
+            if (shared && span.address < (128ULL << 10))
+                supply.emit({supply.now_fs(),"probe_slice_complete",route,span.address,span.bytes,0});
+            supply.return_l2(route,span.address,span.bytes,[this,read](double at) {
+                finish_batch(read,at,true);
+            });
+        });
+    }
+
+    void release_fill(unsigned slice, Address bytes) {
+        if (!fills_live_[slice] || fill_bytes_live_[slice] < bytes)
+            throw std::logic_error("Unbalanced L2 fill release");
+        fill_bytes_live_[slice]-=bytes;
+        --fills_live_[slice];
+        release_descriptor(slice);
+        admit_fills(slice);
+    }
+
+    // A free slot can be granted directly only to the head of its Slice.
+    // Inline and queued rows use exactly the same pair of limits.
+    bool reserve_fill(unsigned slice,Address bytes) {
+        if (fills_live_[slice]>=slice_timing_.fills_per_slice) return false;
+        const auto cap=slice_timing_.fill_bytes_per_slice;
+        if (cap && bytes>cap) throw std::logic_error("An L2 fill exceeds the slice storage");
+        if (cap && bytes>cap-fill_bytes_live_[slice]) return false;
+        fill_bytes_live_[slice]+=bytes;
+        peak_fill_bytes_=std::max(peak_fill_bytes_,fill_bytes_live_[slice]);
+        peak_fills_=std::max(peak_fills_,++fills_live_[slice]);
+        return true;
+    }
+
+    void submit_single(const ReadPtr& read,Address address) {
+        const auto& a=read->access;
+        supply.read_fill(a.route,{address,a.span_bytes},
+            [this,slot=delivery_slot(read)](ReadSpan span,Time,bool ok,auto) {
+                finish_single_use(*slot,tags_->slice(span.address,-1),span,ok);
+            },{},a.identity);
+    }
 
     void admit_fills(unsigned slice) {
         auto& queue = fill_wait_[slice];
         while (fills_live_[slice] < slice_timing_.fills_per_slice && !queue.empty()) {
+            const auto& head=queue.front();
+            const auto bytes=head.single ? head.single->access.span_bytes : head.fill->span.bytes;
+            if (!reserve_fill(slice,bytes)) break;
             auto next = std::move(queue.front());
             queue.pop_front();
-            peak_fills_ = std::max(peak_fills_, ++fills_live_[slice]);
+            if (next.single) {
+                submit_single(next.single,next.address);
+                continue;
+            }
             const auto route = next.fill->sectors.front().route;
             const auto span = next.fill->span;
             auto ranges = std::move(next.fill->ranges);
@@ -1453,14 +2098,13 @@ private:
     void finish_admitted_fill(Fill& fill, unsigned slice, bool ok) {
         if (fill.consumers.size() == slice_timing_.readers_per_fill) --full_reader_lists_;
         wake_readers(fill, true);
-        release_descriptor(slice);
-        --fills_live_[slice];
-        admit_fills(slice);
+        release_fill(slice,fill.span.bytes);
         const auto now = supply.now();
         for (const auto& reader : fill.consumers)
             if (reader.owner && reader.owner->id) reader.owner->joined.erase(&fill);
         for (const auto& reader : fill.consumers) {
-            if (ok && (!reader.owner || !reader.owner->stop)) reader.receive(now);
+            if (reader.whole) return_row(reader.whole,fill.span,ok && !reader.owner->stop,true);
+            else if (ok && (!reader.owner || !reader.owner->stop)) reader.receive(now);
             else reader.abandoned(now);
         }
         for (const auto& notify : fill.drain_notifications) notify(now);
@@ -1524,7 +2168,7 @@ private:
             if (refs->second.empty()) by_replica.erase(refs);
             sector.generation = 0;
         }
-        occupancy -= sector_bytes;
+        occupancy -= sector_bytes*units(key);
         if (!tags_) lru.erase(sector.position);
         sector.valid = 0;
     }
@@ -1584,7 +2228,7 @@ private:
                 make_room(sector_bytes);
                 sector.position = lru.insert(streaming ? lru.end() : lru.begin(), key);
             }
-            occupancy += sector_bytes;
+            occupancy += sector_bytes*units(key);
             if (replica) {
                 sector.generation = replica->generation;
                 by_replica[replica->generation].insert(key);
@@ -1595,7 +2239,12 @@ private:
         publish_descriptor_address(key, added);
     }
 
+    Route single_use_route_=Route::hbm;
+    struct CleanRange { Address begin,end,live; bool whole; };
+    std::vector<CleanRange> clean_;
+    Address single_use_begin_=0, single_use_bytes_=0, single_use_rows_=0, restored_sectors_=0;
     Address capacity_;
+    WriteObserver write_observer_;
     GpuL2Tags::Observer residency_observer_;
     double lookup_ns_, bytes_per_ns_, remote_hit_ns_;
     std::unique_ptr<GpuMemoryIssue> memory_issue_;
@@ -1615,7 +2264,11 @@ private:
     GpuL2SliceTiming slice_timing_;
     std::optional<GpuL2Tags> tags_;
     std::array<SlicePort, slice_count> slice_returns_{};
+    Address slice_width_=0;
+    Time slice_duration_=0;
     std::array<unsigned, slice_count> fills_live_{};
+    std::array<Address, slice_count> fill_bytes_live_{};
+    Address peak_fill_bytes_=0;
     std::array<std::deque<QueuedFill>, slice_count> fill_wait_{};
     unsigned peak_fills_ = 0, peak_fill_readers_ = 0;
     unsigned peak_descriptors_ = 0;
@@ -1624,6 +2277,11 @@ private:
     Address descriptor_credit_wakes_ = 0, descriptor_address_wakes_ = 0;
     std::array<unsigned, slice_count> descriptors_live_{};
     std::array<bool, slice_count> descriptor_pump_{};
+    std::array<unsigned,slice_count> descriptor_next_{};
+    std::uint64_t descriptor_stamp_=0;
+    unsigned descriptor_tail_=0;
+    ReadQueue deliveries_, idle_nodes_;
+    Address delivery_packets_=0, delivery_rows_=0;
     std::array<ReadQueue, slice_count> descriptor_wait_{};
     std::unordered_map<Key, ReadQueue, KeyHash> descriptor_address_wait_;
     std::unordered_map<Fill*, std::deque<ReadPtr>> reader_wait_;
@@ -1632,15 +2290,21 @@ private:
     Address late_cross_slice_refills_ = 0;
     double slice_return_wait_ns_ = 0;
     Address evicted_sectors_ = 0;
-    Address stored_bytes_ = 0, dirty_sectors_ = 0;
+    Time store_free_ = 0;
+    Address stored_bytes_ = 0, dirty_sectors_ = 0, dirty_allocations_ = 0;
+    std::vector<DirtySet> dirty_sets_;
+    Address early_writebacks_ = 0;
     // Cache nodes and pending masks are recycled within the single-threaded replay.
     std::pmr::unsynchronized_pool_resource storage_;
+    std::array<std::vector<std::unique_ptr<Sector>>,2> indexed_;
+    std::vector<std::unique_ptr<Sector>> retired_lines_;
     Entries entries{&storage_};
     // References survive rehash. erase() clears this hint before destroying the line.
     Key recent_key_{};
     SectorLine* recent_line_ = nullptr;
     Blocks blocks{&storage_};
     LocalPages local_pages{&storage_};
+    std::array<std::vector<LocalPages::iterator>,2> page_index_;
     LocalPages::iterator last_page_ = local_pages.end();
     const bool use_page_hint_ = std::getenv("V3_L2_PAGE_LOOKUP_HINT") != nullptr;
     std::unordered_map<std::uint64_t, std::unordered_set<Key, KeyHash>> by_replica;

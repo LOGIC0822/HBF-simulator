@@ -19,6 +19,11 @@ struct SmWindow {
 // operation only after its result is ready. Other engines retain their own time.
 class SmService {
 public:
+    Time prefix_cycles(SmEngine engine, Time eligible) const {
+        const auto& port=ports_[static_cast<unsigned>(engine)];
+        return eligible>port.free ? 0 : port.cycles;
+    }
+
     SmWindow reserve(SmEngine engine, Time eligible, std::uint64_t cycles, std::uint64_t clock) {
         if (!cycles) return {eligible, eligible};
         auto& port = ports_[static_cast<unsigned>(engine)];

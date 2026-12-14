@@ -1,0 +1,7 @@
+{
+  "prefill": {
+    "kv_pack_k": {"stream": "pack-k", "after": ["rope"]},
+    "kv_pack_v": {"stream": "pack-v", "after": ["rope"]},
+    "prefill_attention": {"stream": "main", "after": ["kv_pack_k", "kv_pack_v"]}
+  }
+}

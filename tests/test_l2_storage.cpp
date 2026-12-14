@@ -1,6 +1,9 @@
 #include "gpu_l2.hpp"
 
 #include <iostream>
+#include <random>
+#include <string>
+#include <tuple>
 #include <stdexcept>
 
 using namespace hbf_hybrid;
@@ -43,6 +46,39 @@ void cross_line(std::optional<GpuL2Geometry> geometry) {
     cache.read({Route::hbm, 128, 16}, false, traffic, done);
     supply.drain();
     check(traffic.misses == 72 && reads == 5, "Reading after line deletion used a stale entry");
+}
+
+void tag_storage_equivalence() {
+    using Mask = GpuL2Tags::Mask;
+    using Entry = std::tuple<std::string, Route, Address, Mask, unsigned, unsigned, std::size_t>;
+    const auto replay = [](bool compact) {
+        GpuL2Geometry geometry{2, 16, 0x2000};
+        geometry.compact_tags = compact;
+        GpuL2Tags tags(4 * page_bytes, geometry);
+        std::vector<Entry> log;
+        tags.observe([&](auto... fields) { log.emplace_back(fields...); });
+        const auto evict = [&](Route route, Address address, Mask mask) {
+            log.emplace_back("lost", route, address, mask, 0, 0, 0);
+        };
+        std::mt19937 rng(173);
+        for (unsigned i = 0; i < 10000; ++i) {
+            const Route route = Route(rng() % 3);
+            const Address address = (rng() % 256) * 128 + (rng() % 4) * 32;
+            const Mask mask = 1u << (rng() % 32);
+            const unsigned bank = rng() % 2;
+            const auto dirty = [](Route, Address a, Mask m) { return (a & 256) && (m & 31); };
+            const bool wb = tags.needs_writeback(route, address, bank, dirty);
+            log.emplace_back("writeback", route, address, mask, bank, wb, 0);
+            if (i % 7 == 0) tags.fill_once(route, address, 128-address%128, bank, evict);
+            else tags.fill(route, address, mask, i%3 ? -1 : int(bank), evict, i%5 == 0);
+            const auto peer = tags.peer_hit_mask(route, address, mask, bank);
+            if (peer && i%2) tags.publish_peer_hit(route, address, peer, bank, evict);
+            if (i%17 == 0) tags.protect(route, address);
+            if (i%11 == 0) tags.discard(route, address, ~Mask{0});
+        }
+        return log;
+    };
+    check(replay(true) == replay(false), "Compact tag storage changed a cache transition");
 }
 
 void compact_block() {
@@ -127,6 +163,74 @@ GpuL2Geometry slice_geometry() {
     GpuL2Geometry geometry{2, 16, 0x122000};
     geometry.a100_slices = true;
     return geometry;
+}
+
+// Distinct full keys can have identical low address bits and fingerprints.
+// All sixteen ways must be searched, with the same victim as the list LRU.
+void colliding_tag_keys() {
+    auto geo=slice_geometry();
+    geo.compact_tags=true;
+    geo.replication=GpuL2Replication::peer_hits;
+    GpuL2Tags tags(40ULL << 20,geo);
+    constexpr Address stride=25ULL << 40;
+    std::vector<std::pair<Route,Address>> lost;
+    const auto evict=[&](Route route,Address addr,auto mask) {
+        check(mask==1,"Unexpected sector mask in collision test");
+        lost.emplace_back(route,addr);
+    };
+    for (unsigned i=0;i<16;++i) {
+        auto address=(i/2)*stride;
+        check(tags.set(address,0)==tags.set(0,0),"Collision addresses mapped to distinct sets");
+        tags.fill(i%2 ? Route::direct : Route::hbm,address,1,-1,evict);
+    }
+    check(tags.peer_hit_mask(Route::hbm,0,1,0)==0,"Lost first matching way");
+    tags.fill(Route::hbm,8*stride,1,-1,evict);
+    check(lost==std::vector<std::pair<Route,Address>>{{Route::direct,0}},
+          "A colliding address or route changed the LRU victim");
+    tags.discard(Route::hbm,0,1);
+    tags.fill(Route::hbm,9*stride,1,-1,evict);
+    check(lost.size()==1 && !tags.peer_hit_mask(Route::hbm,9*stride,1,0),
+          "Reusing a discarded way changed the tag comparison");
+}
+
+void row_lifetime() {
+    // Compare unobserved delivery with the original observed callback path.
+    // Small receiver slots split each row. The last callback posts a new read.
+    const auto run=[](bool observe) {
+        auto cfg=config();
+        cfg.batch_service=true;
+        cfg.address_receive_bytes=32;
+        cfg.gpu_return={16,3*fs_per_ns,1};
+        auto geo=slice_geometry();
+        geo.compact_tags=true;
+        geo.replication=GpuL2Replication::peer_hits;
+        Memory::Observer trace;
+        if (observe) trace=[](const TraceEvent&) {};
+        GpuReplaySupply supply(cfg,nullptr,Route::hbm,0,0,trace,0,true);
+        GpuL2 cache(40ULL<<20,1,5760,supply,false,false,true,geo,7,false,{{},true,1,2,1});
+        cache.declare_whole_lines(Route::hbm,0,4*page_bytes);
+        const GpuAccess rows{Route::hbm,0,128,16,256};
+        GpuCacheStats stats{};
+        std::vector<std::pair<unsigned,Time>> log;
+        std::function<void(unsigned)> issue;
+        issue=[&](unsigned i) {
+            cache.read(rows,false,stats,[&,i](double) {
+                log.emplace_back(i,supply.now_fs());
+                if (i<5) issue(i+2);
+            },1,(i/2)%2);
+        };
+        issue(0);
+        issue(1);
+        supply.run_until([&] { return !log.empty(); });
+        check(log.size()==1,"Partial run crossed a packet boundary");
+        supply.drain();
+        check(log.size()==7 && cache.deliveries_drained() && stats.hit && stats.merged &&
+              supply.counters().gpu_return==7*rows.bytes(),"Packet lifetime or return byte mismatch");
+        if (!observe) check(cache.delivery_rows()>cache.delivery_packets(),
+                            "No return callback sharing exercised");
+        return log;
+    };
+    check(run(false)==run(true),"Shared row callbacks changed completion order or time");
 }
 
 void slice_merge_window() {
@@ -262,6 +366,9 @@ void same_tick_precision(Time origin) {
 int main() {
     cross_line({});
     cross_line(GpuL2Geometry{2, 2, 128});
+    tag_storage_equivalence();
+    colliding_tag_keys();
+    row_lifetime();
     compact_block();
     write_back({});
     write_back(GpuL2Geometry{1, 1, 0});
